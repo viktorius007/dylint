@@ -1,0 +1,14 @@
+[package]
+name = "ui_test_target"
+version = "6.3.2"
+edition = "2024"
+
+[[test]]
+name = "suite"
+harness = false
+
+[[bench]]
+name = "bench"
+harness = false
+
+[workspace]

@@ -16,7 +16,8 @@ The lint does not apply inside macro arguments. So false negatives could result.
 ### Note
 
 This lint doesn't warn in build scripts (`build.rs`) or test contexts, as they often need to
-reference absolute paths.
+reference absolute paths. Test contexts include integration tests and benchmarks built
+without the libtest harness (`harness = false`).
 
 ### Example
 
