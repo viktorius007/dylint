@@ -12,7 +12,7 @@ use rustc_hir::{Expr, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_span::Span;
 use std::{
-    env::home_dir,
+    env::{self, home_dir},
     path::{Path, PathBuf},
 };
 
@@ -33,7 +33,8 @@ dylint_linting::impl_late_lint! {
     /// ### Note
     ///
     /// This lint doesn't warn in build scripts (`build.rs`) or test contexts, as they often need to
-    /// reference absolute paths.
+    /// reference absolute paths. Test contexts include integration tests and benchmarks built
+    /// without the libtest harness (`harness = false`).
     ///
     /// ### Example
     ///
@@ -61,6 +62,7 @@ dylint_linting::impl_late_lint! {
 #[derive(Default)]
 pub struct AbsHomePath {
     home: OnceCell<Option<PathBuf>>,
+    test_target: OnceCell<bool>,
 }
 
 impl<'tcx> LateLintPass<'tcx> for AbsHomePath {
@@ -72,6 +74,16 @@ impl<'tcx> LateLintPass<'tcx> for AbsHomePath {
             .crate_name
             .as_ref()
             .is_some_and(|crate_name| crate_name == "build_script_build")
+        {
+            return;
+        }
+
+        // Skip integration tests and benchmarks, including those without the libtest harness, whose
+        // code is not inside test functions. Cargo sets `CARGO_TARGET_TMPDIR` only when compiling
+        // them.
+        if *self
+            .test_target
+            .get_or_init(|| env::var_os("CARGO_TARGET_TMPDIR").is_some())
         {
             return;
         }
@@ -185,6 +197,23 @@ fn context_allowance() {
                         || line.contains("src/main.rs:8:13")
                         || line.contains("src/main.rs:9:13")),
                     "The abs_home_path lint should not trigger for lines other than src/main.rs:8:13 or src/main.rs:9:13: {stderr}"
+                );
+            },
+        },
+        TestCase {
+            context_name: "test and bench targets without the libtest harness",
+            manifest_path: "ui_test_target/Cargo.toml",
+            deny_warnings: false,
+            assert_fn: |output: &Output| {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // The binary target still warns, so the allowance is per target, not per package
+                assert!(
+                    stderr.contains("src/main.rs:3:13"),
+                    "Expected the abs_home_path lint to trigger in the binary target: {stderr}"
+                );
+                assert!(
+                    !stderr.contains("tests/suite.rs") && !stderr.contains("benches/bench.rs"),
+                    "The abs_home_path lint was incorrectly triggered in a test or bench target: {stderr}"
                 );
             },
         },

@@ -1,0 +1,24 @@
+# cargo-deny settings: the standard's defaults (~/.claude/references/repo-standard/alint/rust/deny.yml), written by
+# `alint fix` when the file is missing. alint refuses a copy that lacks or changes one of them;
+# a repository adds its own keys and tables (licenses, exceptions with a reason).
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

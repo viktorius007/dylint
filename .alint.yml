@@ -1,0 +1,7 @@
+# Written once by the standard's pre-commit hook: the standard's rule set and the repository's
+# baseline (alint baseline), nothing else.
+version: 2
+allow_out_of_root: true
+extends:
+  - "{{env.HOME}}/.claude/references/repo-standard/alint/rust.yml"
+baseline: .alint-baseline.json

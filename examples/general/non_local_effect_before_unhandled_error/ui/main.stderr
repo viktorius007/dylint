@@ -84,5 +84,17 @@ note: error is determined here
 LL |     Err(VarError::NotPresent)
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-warning: 5 warnings emitted
+warning: unhandled call to `non_local_effect_before_match_on_four_variant_enum`, which performs a non-local effect before returning an error
+  --> $DIR/main.rs:199:13
+   |
+LL |     let _ = non_local_effect_before_match_on_four_variant_enum(flag, member);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/main.rs:190:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+
+warning: 6 warnings emitted
 

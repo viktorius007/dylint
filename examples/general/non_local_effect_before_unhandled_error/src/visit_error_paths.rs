@@ -5,8 +5,8 @@ use rustc_index::bit_set::DenseBitSet;
 use rustc_lint::{LateContext, LintContext};
 use rustc_middle::{
     mir::{
-        AggregateKind, BasicBlock, Body, Local, Place, ProjectionElem, RETURN_PLACE, Rvalue,
-        START_BLOCK, StatementKind, Terminator, TerminatorKind,
+        AggregateKind, BasicBlock, Body, Local, Place, RETURN_PLACE, Rvalue, START_BLOCK,
+        StatementKind, Terminator, TerminatorKind,
     },
     ty::{AdtDef, TyCtxt},
 };
@@ -78,20 +78,25 @@ impl State {
             self.possible_variants.contains(VariantIdx::from_u32(1))
         }
     }
-    fn is_local(&self, local: Local) -> bool {
-        self.local == Some(local)
+    // A place denotes the tracked value only when it is the whole local. A projection (a field
+    // or a downcast) denotes a part of the value, whose type and variants are not the tracked
+    // value's.
+    fn is_local(&self, place: Place<'_>) -> bool {
+        self.local.is_some() && place.as_local() == self.local
     }
-    fn remove_local(&mut self, local: Local) -> bool {
-        if self.is_local(local) {
+    fn remove_local(&mut self, place: Place<'_>) -> bool {
+        if self.is_local(place) {
             self.local = None;
             true
         } else {
             false
         }
     }
-    fn set_local(&mut self, local: Local) {
+    // If `place` is a part of a value, the local stays `None`: the error was moved out of that
+    // value, which is not itself tracked.
+    fn set_local(&mut self, place: Place<'_>) {
         assert!(self.local.is_none());
-        self.local = Some(local);
+        self.local = place.as_local();
     }
     fn remove_possible_variant(&mut self, variant: VariantIdx, span: Span) {
         if self.confirmed_variant.is_none() {
@@ -160,20 +165,20 @@ where
                     let (assign_place, rvalue) = assign.as_ref();
                     if let Rvalue::Aggregate(kind, _) = rvalue
                         && let AggregateKind::Adt(_, variant_index, _, _, _) = kind.as_ref()
-                        && state.is_local(assign_place.local)
+                        && state.is_local(*assign_place)
                     {
                         state.set_confirmed_variant(*variant_index, statement.source_info.span);
-                    } else if state.remove_local(assign_place.local)
+                    } else if state.remove_local(*assign_place)
                         && let Rvalue::Use(rvalue_operand, _) = rvalue
                         && let Some(rvalue_place) = rvalue_operand.place()
                     {
-                        state.set_local(rvalue_place.local);
+                        state.set_local(rvalue_place);
                     }
                 }
                 StatementKind::SetDiscriminant {
                     place,
                     variant_index,
-                } if state.is_local(place.local) => {
+                } if state.is_local(**place) => {
                     state.set_confirmed_variant(*variant_index, statement.source_info.span);
                 }
                 _ => {}
@@ -207,25 +212,19 @@ where
                     unreachable!();
                 }
                 TerminatorKind::Call { destination, .. } => {
-                    if state.remove_local(destination.local)
+                    if state.remove_local(*destination)
                         && let _ = self.contributing_calls.insert(predecessor)
                         && let Some(arg_place) = is_from_residual_or_try_implementor_method_call(
                             self.cx, self.mir, terminator,
                         )
                     {
-                        state.set_local(arg_place.local);
+                        state.set_local(arg_place);
                     }
                 }
                 TerminatorKind::SwitchInt { targets, .. } => {
                     if let Some(rvalue_place) =
-                            ends_with_discriminant_switch(self.cx, self.mir, predecessor)
-                        // smoelius: The next list may need to expand beyond just
-                        // `ProjectionElem::Downcast`.
-                        && !rvalue_place
-                            .projection
-                            .iter()
-                            .any(|elem| matches!(elem, ProjectionElem::Downcast(_, _)))
-                        && state.is_local(rvalue_place.local)
+                        ends_with_discriminant_switch(self.cx, self.mir, predecessor)
+                        && state.is_local(rvalue_place)
                     {
                         let adt_def = self.mir.local_decls[RETURN_PLACE].ty.ty_adt_def().unwrap();
                         for (value, target) in targets.iter() {

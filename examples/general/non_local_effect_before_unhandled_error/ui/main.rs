@@ -169,3 +169,32 @@ pub mod transitive {
         let _ = passthrough(flag);
     }
 }
+
+// --- Error moved out of a field of an enum with more than two variants ---
+//
+// The error on the `Read` arm is moved out of a field of `member`, and `member` is then matched
+// on. Its discriminants 2 and 3 have no counterpart in `Result`, so the analysis must not treat
+// `member` as the value being returned.
+
+pub enum Member {
+    Read { rest: Result<(), VarError> },
+    Absent,
+    Refused(VarError),
+    Unread(VarError),
+}
+
+pub fn non_local_effect_before_match_on_four_variant_enum(
+    flag: &mut bool,
+    member: Member,
+) -> Result<Option<u32>, VarError> {
+    *flag = true;
+    match member {
+        Member::Read { rest } => rest.map(|()| Some(0)),
+        Member::Absent => Ok(None),
+        Member::Refused(error) | Member::Unread(error) => Err(error),
+    }
+}
+
+pub fn caller_ignore_match_on_four_variant_enum(flag: &mut bool, member: Member) {
+    let _ = non_local_effect_before_match_on_four_variant_enum(flag, member);
+}

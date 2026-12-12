@@ -1,0 +1,8 @@
+# The toolchain: the standard's defaults (~/.claude/references/repo-standard/alint/rust/toolchain.yml), written by
+# `alint fix` when the file is missing. alint refuses a copy that lacks or changes one of them;
+# a repository adds its own keys (targets).
+
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "llvm-tools", "rust-analyzer", "rust-src", "rustfmt"]
+profile = "minimal"
