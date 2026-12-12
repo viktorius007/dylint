@@ -1,0 +1,17 @@
+# cargo-arc 0.6.2 rules (pinned in ~/.claude/references/repo-standard/mise.toml). This file is the
+# standard's arc/arc-rules.toml, byte for byte; alint (arc-rules-is-template) refuses any other text.
+# The standard's pre-commit gate runs `cargo arc check` from the repository root on every commit that
+# stages Rust or this file, and refuses on a violation; run the same command to see a verdict before
+# committing. No exemption file: the gate refuses an arc-baseline.toml beside this file.
+[config]
+version = 1
+
+# A module pair cycle: module a names module b and b names a. The same verdict as Dylint
+# `module_cycles` (which stays at pre-push), here at commit. Module tree cycles stay on Dylint.
+[[rules]]
+type = "no-cycles"
+name = "no module cycles"
+scope = "**"
+allow = [
+  { from = "**", to = "super", reason = "a child module may name its parent" },
+]
