@@ -2,11 +2,11 @@ use crate::{error::warn, opts};
 use anyhow::{Context, Result, anyhow, ensure};
 use dylint_internal::{
     CommandExt, cargo, driver as dylint_driver, env, home,
-    rustup::{SanitizeEnvironment, toolchain_path},
+    rustup::{SanitizeEnvironment, parse_toolchain, toolchain_path},
 };
 use semver::Version;
 use std::{
-    env::{consts, home_dir, var_os},
+    env::{home_dir, var_os},
     ffi::OsString,
     fs::{copy, create_dir_all, rename, write},
     path::{Path, PathBuf},
@@ -143,8 +143,6 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
 
     initialize(toolchain, package)?;
 
-    let metadata = cargo::metadata(package)?;
-
     let toolchain_path = toolchain_path(package)?;
 
     // smoelius: The commented-out code was the old behavior. It would cause the driver to have
@@ -162,18 +160,28 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
         warn(opts, "In debug mode building driver from `crates.io`");
     }
 
-    cargo::build(&format!("driver for toolchain `{toolchain}`"))
+    let mut command = cargo::build(&format!("driver for toolchain `{toolchain}`"))
         .quiet(opts.quiet)
-        .build()
+        .build();
+    command
         .sanitize_environment()
         .envs([(env::RUSTFLAGS, rustflags)])
-        .current_dir(package)
-        .success()?;
-
-    let binary = metadata
-        .target_directory
-        .join("debug")
-        .join(format!("dylint_driver-{toolchain}{}", consts::EXE_SUFFIX));
+        .current_dir(package);
+    if opts.library_selection().target_dir.is_some() {
+        // Keep this temporary build out of the checked project's artifact directory.
+        command.args(["--target-dir", "target"]);
+    }
+    let name = format!("dylint_driver-{toolchain}");
+    let manifest = dunce::canonicalize(package)?.join("Cargo.toml");
+    let host = parse_toolchain(toolchain).map(|(_, target)| target);
+    let binary = cargo::artifact_path(
+        cargo::build_artifacts(&mut command, opts.quiet)?
+            .into_iter()
+            .filter(|artifact| artifact.manifest_path == manifest && artifact.target.name == name)
+            .filter_map(|artifact| artifact.executable.map(PathBuf::from)),
+        host.as_deref(),
+        &name,
+    )?;
 
     let named_temp_file =
         NamedTempFile::new_in(driver_dir).with_context(|| "Could not create temporary file")?;
@@ -183,7 +191,8 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
 
     copy(&binary, &named_temp_file).with_context(|| {
         format!(
-            "Could not copy `{binary}` to `{}`",
+            "Could not copy `{}` to `{}`",
+            binary.display(),
             named_temp_file.path().to_string_lossy()
         )
     })?;

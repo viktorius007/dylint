@@ -2,7 +2,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use dylint_internal::{
     CommandExt, cargo, env, library_path_with_toolchain, library_plain_filename,
     packaging::isolate,
-    rustup::active_toolchain,
+    rustup::{active_toolchain, parse_toolchain},
     testing::{copy_dir, new_template},
 };
 use predicates::prelude::*;
@@ -67,9 +67,23 @@ fn metadata_respects_lockfile_flags() {
 
 #[test]
 fn target_dir() {
+    target_dir_inner(false);
+}
+
+#[test]
+fn target_dir_with_explicit_target() {
+    target_dir_inner(true);
+}
+
+fn target_dir_inner(explicit_target: bool) {
     let root = tempdir().unwrap();
     let path = root.path();
     let library = dunce::canonicalize("../examples/general/crate_wide_allow").unwrap();
+    let target = explicit_target.then(|| {
+        let toolchain = active_toolchain(&library).unwrap();
+        let (_, target) = parse_toolchain(&toolchain).unwrap();
+        target
+    });
     create_dir_all(path.join("src")).unwrap();
     write(path.join("src/lib.rs"), "").unwrap();
     write(
@@ -87,6 +101,9 @@ fn target_dir() {
             .args(["dylint", "--path"])
             .arg(&library)
             .args(["--target-dir", "cli-target"]);
+        if let Some(target) = &target {
+            command.env("CARGO_BUILD_TARGET", target);
+        }
         command
     };
     command().assert().success();
@@ -98,7 +115,10 @@ fn target_dir() {
         .args(["--no-build", "--", "--target-dir=check-target"])
         .assert()
         .success();
-    assert!(path.join("check-target/debug").is_dir());
+    let check_target = path.join("check-target");
+    let check_target =
+        target.map_or_else(|| check_target.clone(), |target| check_target.join(target));
+    assert!(check_target.join("debug").is_dir());
 }
 
 #[test]

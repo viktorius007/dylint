@@ -3,9 +3,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::{Error, Metadata, MetadataCommand, Package as MetadataPackage, TargetKind};
 use cargo_util_schemas::manifest::{StringOrVec, TomlDetailedDependency};
 use dylint_internal::{
-    CommandExt, cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
-    link::copy_library,
-    rustup::{SanitizeEnvironment, active_toolchain},
+    cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
+    link::copy_library_if_changed,
+    rustup::{SanitizeEnvironment, active_toolchain, parse_toolchain},
 };
 use glob::glob;
 use serde::{Deserialize, de::IntoDeserializer};
@@ -489,36 +489,32 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
     if !opts.library_selection().no_build {
         // smoelius: Clear `RUSTFLAGS` so that changes to it do not cause workspace metadata entries
         // to be rebuilt.
-        cargo::build(&format!("workspace metadata entry `{}`", package.id.name()))
-            .quiet(opts.quiet)
-            .build()
+        let mut command =
+            cargo::build(&format!("workspace metadata entry `{}`", package.id.name()))
+                .quiet(opts.quiet)
+                .build();
+        command
             .sanitize_environment()
             .env_remove(env::RUSTFLAGS)
             .current_dir(&package.root)
-            .args([
-                "--release",
-                "--target-dir",
-                &package.target_directory.to_string_lossy(),
-            ])
-            .success()?;
-
-        let path_with_toolchain = copy_library(
-            &package.library_plain_path(),
+            .args(["--release", "--target-dir"])
+            .arg(&package.target_directory);
+        let filename = library_plain_filename(&package.lib_name);
+        let manifest = package.root.join("Cargo.toml");
+        let host = parse_toolchain(&package.toolchain).map(|(_, target)| target);
+        let plain_path = cargo::artifact_path(
+            cargo::build_artifacts(&mut command, opts.quiet)?
+                .into_iter()
+                .filter(|artifact| {
+                    artifact.manifest_path == manifest && artifact.target.name == package.lib_name
+                })
+                .flat_map(|artifact| artifact.filenames)
+                .filter(|filename_path| filename_path.file_name() == Some(&filename))
+                .map(PathBuf::from),
+            host.as_deref(),
             &package.lib_name,
-            &package.toolchain,
         )?;
-
-        assert_eq!(path, path_with_toolchain);
-
-        let exists = path
-            .try_exists()
-            .with_context(|| format!("Could not determine whether `{}` exists", path.display()))?;
-
-        ensure!(
-            exists,
-            "Could not find `{}` despite successful build",
-            path.display()
-        );
+        copy_library_if_changed(&plain_path, &path)?;
     }
 
     dunce::canonicalize(&path)
@@ -533,12 +529,6 @@ impl Package {
             &self.lib_name,
             &self.toolchain,
         )
-    }
-
-    pub fn library_plain_path(&self) -> PathBuf {
-        self.target_directory
-            .join("release")
-            .join(library_plain_filename(&self.lib_name))
     }
 }
 

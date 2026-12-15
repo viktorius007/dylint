@@ -7,7 +7,7 @@ use regex::Regex;
 use std::{
     env::current_dir,
     ffi::OsStr,
-    fs::{File, copy, metadata},
+    fs::{File, copy, create_dir_all, metadata},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -69,11 +69,19 @@ pub fn copy_library(plain_path: &Path, lib_name: &str, toolchain: &str) -> Resul
         .or_else(|| strip_build(parent))
         .unwrap_or_else(|| parent.to_path_buf())
         .join(filename_with_toolchain);
+    copy_library_if_changed(plain_path, &path_with_toolchain)?;
+    Ok(path_with_toolchain)
+}
+
+pub fn copy_library_if_changed(plain_path: &Path, path_with_toolchain: &Path) -> Result<()> {
     // Avoid changing the copied library's modification time when Cargo reused the existing build
     // artifact. Rustc tracks loaded libraries as file dependencies, so an unnecessary overwrite
     // can cause Cargo to rebuild the crate being checked.
-    if !files_are_equal(plain_path, &path_with_toolchain)? {
-        copy(plain_path, &path_with_toolchain).with_context(|| {
+    if !files_are_equal(plain_path, path_with_toolchain)? {
+        if let Some(parent) = path_with_toolchain.parent() {
+            create_dir_all(parent)?;
+        }
+        copy(plain_path, path_with_toolchain).with_context(|| {
             format!(
                 "Could not copy `{}` to `{}`",
                 plain_path.to_string_lossy(),
@@ -82,7 +90,7 @@ pub fn copy_library(plain_path: &Path, lib_name: &str, toolchain: &str) -> Resul
         })?;
     }
 
-    Ok(path_with_toolchain)
+    Ok(())
 }
 
 fn strip_deps(path: &Path) -> Option<PathBuf> {

@@ -2,7 +2,7 @@ use crate::{CommandExt, home};
 use anstyle::Style;
 use anyhow::{Result, anyhow, ensure};
 use bitflags::bitflags;
-use cargo_metadata::{Metadata, MetadataCommand, Package, PackageId};
+use cargo_metadata::{Artifact, Message, Metadata, MetadataCommand, Package, PackageId};
 use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
@@ -156,6 +156,52 @@ impl Builder {
             command.stderr(Stdio::null());
         }
         command
+    }
+}
+
+pub fn build_artifacts(command: &mut Command, quiet: bool) -> Result<Vec<Artifact>> {
+    if !quiet {
+        command.stderr(Stdio::inherit());
+    }
+    let output = command
+        .arg("--message-format=json-render-diagnostics")
+        .logged_output(true)?;
+    let mut artifacts = Vec::new();
+    for message in Message::parse_stream(output.stdout.as_slice()) {
+        if let Message::CompilerArtifact(artifact) = message? {
+            artifacts.push(artifact);
+        }
+    }
+    Ok(artifacts)
+}
+
+pub fn artifact_path(
+    paths: impl IntoIterator<Item = PathBuf>,
+    host: Option<&str>,
+    name: &str,
+) -> Result<PathBuf> {
+    let mut paths: Vec<_> = paths.into_iter().collect();
+    paths.sort_unstable();
+    paths.dedup();
+    match paths.as_slice() {
+        [] => Err(anyhow!("Cargo did not report an artifact for `{name}`")),
+        [path] => Ok(path.clone()),
+        _ => {
+            // With multiple targets, use the artifact built for the toolchain's host.
+            let mut host_paths = paths.into_iter().filter(|path| {
+                path.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|target| Some(target) == host)
+            });
+            let path = host_paths.next();
+            path.filter(|_| host_paths.next().is_none()).ok_or_else(|| {
+                anyhow!(
+                    "Cargo reported multiple artifacts for `{name}` without a unique host artifact"
+                )
+            })
+        }
     }
 }
 
