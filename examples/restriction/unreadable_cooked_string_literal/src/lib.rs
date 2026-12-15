@@ -3,17 +3,17 @@
 
 extern crate rustc_ast;
 extern crate rustc_errors;
-extern crate rustc_hir;
+extern crate rustc_span;
 
 use clippy_utils::{diagnostics::span_lint_and_sugg, source::snippet_opt};
 use regex::Regex;
-use rustc_ast::ast::{LitKind, StrStyle};
+use rustc_ast::{Expr, ExprKind, token::LitKind};
 use rustc_errors::Applicability;
-use rustc_hir::{HirId, Lit};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{EarlyContext, EarlyLintPass};
+use rustc_span::Span;
 use std::sync::LazyLock;
 
-dylint_linting::declare_late_lint! {
+dylint_linting::declare_early_lint! {
     /// ### What it does
     ///
     /// Checks for cooked string literals that would be more readable as raw string literals.
@@ -58,51 +58,41 @@ fn sanity() {
     );
 }
 
-#[cfg_attr(dylint_lib = "supplementary", allow(commented_out_code))]
-impl<'tcx> LateLintPass<'tcx> for UnreadableCookedStringLiteral {
-    fn check_lit(
-        &mut self,
-        cx: &LateContext<'tcx>,
-        _hir_id: HirId,
-        lit: Lit,
-        _is_negated_pat: bool,
-    ) {
-        if let LitKind::Str(_symbol, StrStyle::Cooked) = lit.node
-            // && let _ = dbg!(_symbol.as_str())
-            // smoelius: `symbol.as_str()` gives us an unescaped string literal. But we need the
-            // escaped string literal to check that it contains contains no escaped characters
-            // besides '\n', '\"', or '\\'.
-            && let Some(s) = snippet_opt(cx, lit.span)
-            // smoelius: Strip quotes.
-            && 2 <= s.len()
-            && s.as_bytes()[0] == b'\"'
-            && s.as_bytes()[s.len() - 1] == b'\"'
-            && let s = &s[1..s.len() - 1]
-            // smoelius: 2 because an escaped character consists of two bytes.
-            && 2 <= s.len()
-            && let chars = escaped_chars(s).collect::<Vec<_>>()
-            && chars
-                .iter()
-                .any(|&(i, x)| b"n\"".contains(&x) && i != 0 && i != s.len() - 2)
-            && chars
-                .iter()
-                .all(|&(_, x)| b"n\"\\".contains(&x))
-        {
-            // smoelius: `symbol.as_str()` gives us an unescaped string literal, but the `{{` and
-            // `}}` are also unescaped. We need to unescape the backslashed characters, but keep the
-            // `{{` and `}}` escaped.
-            let s_unescaped = unescape(s, chars);
-            let n_hashes = required_hashes(&s_unescaped);
-            span_lint_and_sugg(
-                cx,
-                UNREADABLE_COOKED_STRING_LITERAL,
-                lit.span,
-                r"cooked string literal that would be more readable raw",
-                r"use",
-                format!(r#"r{:#>n_hashes$}"{s_unescaped}"{:#>n_hashes$}"#, "", ""),
-                Applicability::MachineApplicable,
-            );
+impl EarlyLintPass for UnreadableCookedStringLiteral {
+    fn check_expr(&mut self, cx: &EarlyContext<'_>, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Lit(lit) if lit.kind == LitKind::Str => check_literal(cx, expr.span),
+            ExprKind::FormatArgs(args)
+                if args.is_source_literal && args.uncooked_fmt_str.0 == LitKind::Str =>
+            {
+                check_literal(cx, args.span);
+            }
+            _ => {}
         }
+    }
+}
+
+fn check_literal(cx: &EarlyContext<'_>, span: Span) {
+    // Use the source text to preserve escapes and doubled format-string braces.
+    if let Some(s) = snippet_opt(cx, span)
+        && let Some(s) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && let chars = escaped_chars(s).collect::<Vec<_>>()
+        && chars
+            .iter()
+            .any(|&(i, x)| b"n\"".contains(&x) && i != 0 && i != s.len() - 2)
+        && chars.iter().all(|&(_, x)| b"n\"\\".contains(&x))
+    {
+        let s_unescaped = unescape(s, chars);
+        let n_hashes = required_hashes(&s_unescaped);
+        span_lint_and_sugg(
+            cx,
+            UNREADABLE_COOKED_STRING_LITERAL,
+            span,
+            r"cooked string literal that would be more readable raw",
+            r"use",
+            format!(r#"r{:#>n_hashes$}"{s_unescaped}"{:#>n_hashes$}"#, "", ""),
+            Applicability::MachineApplicable,
+        );
     }
 }
 

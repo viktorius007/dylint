@@ -54,5 +54,29 @@ warning: cooked string literal that would be more readable raw
 LL |     let _ = "two quote /"## hashes to the right";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `r###"two quote "## hashes to the right"###`
 
-warning: 7 warnings emitted
+warning: cooked string literal that would be more readable raw
+  --> $DIR/main.rs:25:21
+   |
+LL |     let _ = format!("roots = ['inner']/n{settings}");
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: use
+   |
+LL ~     let _ = format!(r"roots = ['inner']
+LL ~ {settings}");
+   |
+
+warning: cooked string literal that would be more readable raw
+  --> $DIR/main.rs:26:32
+   |
+LL |     let _ = matches!(settings, "first/nsecond");
+   |                                ^^^^^^^^^^^^^^^
+   |
+help: use
+   |
+LL ~     let _ = matches!(settings, r"first
+LL ~ second");
+   |
+
+warning: 9 warnings emitted
 

@@ -154,12 +154,10 @@ pub fn cargo_metadata(opts: &opts::Dylint) -> Result<Option<Metadata>> {
 
     let lockfile_args = opts.lockfile_args();
     let require_metadata = lib_sel.manifest_path.is_some() || !lockfile_args.is_empty();
-    let mut command = MetadataCommand::new();
-    if let Some(path) = &lib_sel.manifest_path {
-        command.manifest_path(path);
-    }
-
-    match command.other_options(lockfile_args).exec() {
+    match crate::metadata_command(lib_sel)
+        .other_options(lockfile_args)
+        .exec()
+    {
         Ok(metadata) => Ok(Some(metadata)),
         Err(err) if require_metadata => Err(err.into()),
         Err(err) => {

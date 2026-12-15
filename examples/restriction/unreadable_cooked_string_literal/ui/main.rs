@@ -20,4 +20,9 @@ fn main() {
     let _ = "quote at end \"";
 
     let _ = "escaped char (\x41) that is not \n, \", or \\";
+
+    let settings = "env.no-default-remove = true";
+    let _ = format!("roots = ['inner']\n{settings}");
+    let _ = matches!(settings, "first\nsecond");
+    let _ = format!(concat!("first\n", "{settings}"), settings = settings);
 }

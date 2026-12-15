@@ -198,3 +198,8 @@ pub fn non_local_effect_before_match_on_four_variant_enum(
 pub fn caller_ignore_match_on_four_variant_enum(flag: &mut bool, member: Member) {
     let _ = non_local_effect_before_match_on_four_variant_enum(flag, member);
 }
+
+pub fn caller_inspects_error(flag: &mut bool) {
+    let _ = non_local_effect_deref_assign(flag).unwrap_err();
+    let _ = non_local_effect_deref_assign(flag).expect_err("expected an error");
+}

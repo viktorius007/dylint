@@ -94,6 +94,9 @@ pub struct LibrarySelection {
 
     /// Tag to use when downloading library packages.
     pub tag: Option<String>,
+
+    /// Directory for generated artifacts.
+    pub target_dir: Option<String>,
 }
 
 #[derive(Clone, Debug)]

@@ -241,6 +241,13 @@ struct LibrarySelection {
         help = "Tag to use when downloading library packages"
     )]
     tag: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DIRECTORY",
+        help = "Directory for generated artifacts"
+    )]
+    target_dir: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -351,6 +358,7 @@ impl LibrarySelection {
             patterns,
             rev,
             tag,
+            target_dir,
         } = other;
         self.all |= all;
         option_absorb!(&mut self.branch, branch);
@@ -365,6 +373,7 @@ impl LibrarySelection {
         self.patterns.extend(patterns);
         option_absorb!(&mut self.rev, rev);
         option_absorb!(&mut self.tag, tag);
+        option_absorb!(&mut self.target_dir, target_dir);
     }
 }
 
@@ -384,6 +393,7 @@ impl From<LibrarySelection> for dylint::opts::LibrarySelection {
             patterns,
             rev,
             tag,
+            target_dir,
         } = lib_sel;
         #[allow(deprecated)]
         Self {
@@ -402,6 +412,7 @@ impl From<LibrarySelection> for dylint::opts::LibrarySelection {
             patterns,
             rev,
             tag,
+            target_dir,
         }
     }
 }

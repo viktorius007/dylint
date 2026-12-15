@@ -392,8 +392,6 @@ fn check_or_fix(
     let mut failures = Vec::new();
 
     for (toolchain, paths) in resolved {
-        let target_dir = target_dir(opts, toolchain)?;
-        let target_dir_str = target_dir.to_string_lossy();
         let driver = driver_builder::get(opts, toolchain)?;
         let dylint_libs = serde_json::to_string(&paths)?;
         #[cfg(not(__library_packages))]
@@ -416,7 +414,17 @@ fn check_or_fix(
             cargo::check(&description)
         }
         .build();
-        let mut args = vec!["--target-dir", &target_dir_str];
+        if !check_opts
+            .args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--target-dir" || arg.starts_with("--target-dir="))
+        {
+            command
+                .arg("--target-dir")
+                .arg(target_dir(opts, toolchain)?);
+        }
+        let mut args = Vec::new();
         if let Some(path) = &check_opts.lib_sel.manifest_path {
             args.extend(["--manifest-path", path]);
         }
@@ -590,15 +598,22 @@ fn target_dir(opts: &opts::Dylint, toolchain: &str) -> Result<PathBuf> {
 }
 
 fn metadata_from_library_selection(opts: &opts::Dylint) -> Result<Metadata> {
-    let mut command = MetadataCommand::new();
-    if let Some(path) = &opts.library_selection().manifest_path {
-        command.manifest_path(path);
-    }
-    command
+    metadata_command(opts.library_selection())
         .no_deps()
         .other_options(opts.lockfile_args())
         .exec()
         .map_err(Into::into)
+}
+
+fn metadata_command(lib_sel: &opts::LibrarySelection) -> MetadataCommand {
+    let mut command = MetadataCommand::new();
+    if let Some(path) = &lib_sel.manifest_path {
+        command.manifest_path(path);
+    }
+    if let Some(path) = &lib_sel.target_dir {
+        command.env(env::CARGO_TARGET_DIR, path);
+    }
+    command
 }
 
 #[allow(clippy::unwrap_used)]

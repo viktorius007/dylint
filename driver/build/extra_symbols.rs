@@ -22,7 +22,7 @@ pub fn build() -> Result<()> {
     // Dylint driver being built. We cannot easily access the Dylint driver's rust-toolchain file,
     // so we use the `RUSTUP_TOOLCHAIN` environment variable instead.
     let rustup_toolchain = env::var(env::RUSTUP_TOOLCHAIN)?;
-    let Some(channel) = clippy_utils_has_extra_symbols(&rustup_toolchain)? else {
+    let Some(channel) = extra_symbols_channel(&rustup_toolchain) else {
         write(&path_buf, "const EXTRA_SYMBOLS: &[&str] = &[];")
             .with_context(|| format!("`write` failed for `{}`", path_buf.display()))?;
         return Ok(());
@@ -47,23 +47,11 @@ pub fn build() -> Result<()> {
     Ok(())
 }
 
-fn clippy_utils_has_extra_symbols(rustup_toolchain: &str) -> Result<Option<String>> {
-    let (channel, _) = parse_toolchain(rustup_toolchain)
-        .ok_or_else(|| anyhow!("Could not parse toolchain: {rustup_toolchain}"))?;
-
-    if channel == "nightly" {
-        return Ok(None);
-    }
-
-    let Some(date) = parse_channel_as_nightly(&channel) else {
-        return Ok(None);
-    };
-
-    if date < EXTRA_SYMBOLS_SINCE {
-        return Ok(None);
-    }
-
-    Ok(Some(channel))
+fn extra_symbols_channel(rustup_toolchain: &str) -> Option<String> {
+    let channel = parse_toolchain(rustup_toolchain)
+        .map_or_else(|| rustup_toolchain.to_owned(), |(channel, _)| channel);
+    let date = parse_channel_as_nightly(&channel)?;
+    (EXTRA_SYMBOLS_SINCE <= date).then_some(channel)
 }
 
 fn rev_from_channel(channel: &str) -> Result<Rev> {

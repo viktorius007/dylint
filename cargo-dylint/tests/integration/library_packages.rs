@@ -66,6 +66,42 @@ fn metadata_respects_lockfile_flags() {
 }
 
 #[test]
+fn target_dir() {
+    let root = tempdir().unwrap();
+    let path = root.path();
+    let library = dunce::canonicalize("../examples/general/crate_wide_allow").unwrap();
+    create_dir_all(path.join("src")).unwrap();
+    write(path.join("src/lib.rs"), "").unwrap();
+    write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let command = || {
+        let mut command = cargo_bin_cmd!("cargo-dylint");
+        command
+            .current_dir(path)
+            .env(env::CARGO_TARGET_DIR, path.join("environment-target"))
+            .env_remove(env::DYLINT_LIBRARIES_DIR)
+            .args(["dylint", "--path"])
+            .arg(&library)
+            .args(["--target-dir", "cli-target"]);
+        command
+    };
+    command().assert().success();
+    assert!(path.join("cli-target/dylint/libraries").is_dir());
+    assert!(path.join("cli-target/dylint/target").is_dir());
+    assert!(!path.join("environment-target").exists());
+
+    command()
+        .args(["--no-build", "--", "--target-dir=check-target"])
+        .assert()
+        .success();
+    assert!(path.join("check-target/debug").is_dir());
+}
+
+#[test]
 fn array_pattern() {
     let assert = cargo_bin_cmd!("cargo-dylint")
         .current_dir("../fixtures/array_pattern")
@@ -435,20 +471,33 @@ fn libraries_dir_must_be_absolute() {
 #[test]
 fn library_packages_with_rust_toolchain() {
     let tempdir = tempdir().unwrap();
+    let checkout = dunce::canonicalize("..").unwrap();
+    let repo = git2::Repository::open(&checkout).unwrap();
+    let rev = repo.head().unwrap().peel_to_commit().unwrap().id();
+    let url = url::Url::from_directory_path(checkout).unwrap();
 
     let assert = cargo_bin_cmd!("cargo-dylint")
         .current_dir("../fixtures/library_packages_with_rust_toolchain")
         .env(env::RUST_LOG, "debug")
         // smoelius: Use a temporary target directory to shorten build directory paths for Windows.
         .env(env::CARGO_TARGET_DIR, &*tempdir.path().to_string_lossy())
-        .args(["dylint", "--all"])
+        .args([
+            "dylint",
+            "--git",
+            url.as_str(),
+            "--rev",
+            &rev.to_string(),
+            "--pattern",
+            "examples/general",
+        ])
         .assert()
         .success();
 
-    if cfg!(all(target_arch = "x86_64", not(target_os = "windows"))) {
-        assert.stderr(predicate::str::contains(
-            r#"/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo" "fetch""#,
-        ));
+    if cfg!(unix) {
+        assert.stderr(predicate::str::contains(format!(
+            "{:?} \"fetch\"",
+            cargo::stable_cargo_path(),
+        )));
     }
 }
 
