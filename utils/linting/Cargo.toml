@@ -1,6 +1,6 @@
 [package]
 name = "dylint_linting"
-version = "6.4.0"
+version = "6.6.0"
 authors = ["Samuel E. Moelius III <sam@moeli.us>"]
 description = "Utilities for writing Dylint libraries"
 edition = "2024"
@@ -9,20 +9,20 @@ repository = "https://github.com/trailofbits/dylint"
 
 [dependencies]
 cargo_metadata = "0.23"
-paste = "1.0"
+pastey = "0.2"
 rustversion = "1.0"
 serde = "1.0"
 thiserror = "2.0"
 toml = "1.2"
 
-dylint_internal = { version = "=6.4.0", path = "../../internal", features = [
+dylint_internal = { version = "=6.6.0", path = "../../internal", features = [
     "config",
 ] }
 
 [build-dependencies]
 toml = "1.2"
 
-dylint_internal = { version = "=6.4.0", path = "../../internal", features = [
+dylint_internal = { version = "=6.6.0", path = "../../internal", features = [
     "clippy_utils",
 ] }
 

@@ -1,11 +1,9 @@
 use crate::{error::warn, opts};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use cargo_metadata::{
-    Error, Metadata, MetadataCommand, Package as MetadataPackage, TargetKind, camino::Utf8PathBuf,
-};
+use cargo_metadata::{Error, Metadata, MetadataCommand, Package as MetadataPackage, TargetKind};
 use cargo_util_schemas::manifest::{StringOrVec, TomlDetailedDependency};
 use dylint_internal::{
-    CommandExt, cargo, config, env, library_filename_with_toolchain, library_plain_filename,
+    CommandExt, cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
     link::copy_library,
     rustup::{SanitizeEnvironment, active_toolchain},
 };
@@ -18,17 +16,14 @@ use std::path::{Path, PathBuf, absolute};
 #[path = "cargo_cli/mod.rs"]
 mod impl_;
 
-use impl_::{GlobalContext, PackageId, SourceId, dependency_source_id_and_root};
+use impl_::{GlobalContext, PackageId, SourceId, dependency_source_id_and_root, pkg_dir};
 
 type Object = serde_json::Map<String, serde_json::Value>;
 
 #[derive(Clone, Debug)]
 pub struct Package {
-    /// [`Metadata`] of the workspace being linted
-    ///
-    /// Caching a reference to the [`Metadata`] here ensures that it existed when the package was
-    /// created.
-    metadata: &'static Metadata,
+    /// Directory where the package's libraries are built
+    target_directory: PathBuf,
     /// Path to the package's directory
     pub root: PathBuf,
     /// The package's [`PackageId`], which includes the package's name, version, and source id
@@ -37,8 +32,6 @@ pub struct Package {
     pub lib_name: String,
     /// Toolchain the package uses
     pub toolchain: String,
-    /// Cargo's build directory when `dylint-link` performs the copy; otherwise `None`
-    build_directory: Option<PathBuf>,
 }
 
 impl Eq for Package {}
@@ -64,37 +57,6 @@ impl Ord for Package {
 impl PartialOrd for Package {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-impl Package {
-    pub fn target_directory(&self) -> PathBuf {
-        self.metadata
-            .target_directory
-            .join("dylint/libraries")
-            .join(&self.toolchain)
-            .into_std_path_buf()
-    }
-
-    pub fn library_plain_path(&self) -> PathBuf {
-        self.target_directory()
-            .join("release")
-            .join(library_plain_filename(&self.lib_name))
-    }
-
-    pub fn library_path_with_toolchain(&self) -> PathBuf {
-        // When Dylint copies the library, it does so after Cargo finishes and places the copy in
-        // `target_directory`. But when `dylint-link` performs the copy, it does so during linking
-        // and places the copy relative to the linker output, which can be under `build_directory`.
-        // This is especially relevant when the user changes the build directory location.
-        self.build_directory
-            .clone()
-            .unwrap_or_else(|| self.target_directory())
-            .join("release")
-            .join(library_filename_with_toolchain(
-                &self.lib_name,
-                &self.toolchain,
-            ))
     }
 }
 
@@ -408,23 +370,19 @@ fn library_package(
         let package_id = package_id(&package, source_id.clone());
         let lib_name = package_library_name(&package)?;
         let toolchain = active_toolchain(&path)?;
-        let build_directory = if env::enabled(env::DYLINT_LINK_ENABLE_COPY_LIBRARY) {
-            let target_directory = metadata
-                .target_directory
-                .join("dylint/libraries")
-                .join(&toolchain);
-            let metadata = cargo::metadata_with_target_dir(&path, target_directory)?;
-            metadata.build_directory.map(Utf8PathBuf::into_std_path_buf)
-        } else {
-            None
-        };
-        packages.push(Package {
+        let target_directory = library_package_target_directory(
             metadata,
+            &package,
+            &toolchain,
+            &path,
+            details.git.as_deref(),
+        )?;
+        packages.push(Package {
+            target_directory,
             root: path,
             id: package_id,
             lib_name,
             toolchain,
-            build_directory,
         });
     }
 
@@ -498,9 +456,55 @@ pub fn package_library_name(package: &MetadataPackage) -> Result<String> {
         })
 }
 
-pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> {
-    let target_dir = package.target_directory();
+/// Returns the Cargo target directory for a library package in the workspace being linted.
+pub fn library_package_target_directory(
+    metadata: &Metadata,
+    package: &MetadataPackage,
+    toolchain: &str,
+    package_root: &Path,
+    git: Option<&str>,
+) -> Result<PathBuf> {
+    let dylint_libraries_dir = if let Some(path) = std::env::var_os(env::DYLINT_LIBRARIES_DIR) {
+        let path = home::expand_leading_tilde(&PathBuf::from(path))?;
+        ensure!(
+            path.is_absolute(),
+            "DYLINT_LIBRARIES_DIR contains `{}`, which is not absolute",
+            path.display()
+        );
+        path
+    } else {
+        metadata
+            .target_directory
+            .join("dylint/libraries")
+            .into_std_path_buf()
+    };
+    library_package_target_directory_inner(
+        &dylint_libraries_dir,
+        package,
+        toolchain,
+        package_root,
+        git,
+    )
+}
 
+pub fn library_package_target_directory_inner(
+    libraries_dir: impl AsRef<Path>,
+    package: &MetadataPackage,
+    toolchain: &str,
+    package_root: impl AsRef<Path>,
+    git: Option<&str>,
+) -> Result<PathBuf> {
+    let pkg_dir = pkg_dir(
+        package.name.as_str(),
+        &package.version,
+        toolchain,
+        package_root,
+        git,
+    )?;
+    Ok(libraries_dir.as_ref().join(pkg_dir))
+}
+
+pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> {
     let path = package.library_path_with_toolchain();
 
     if !opts.library_selection().no_build {
@@ -512,18 +516,20 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             .sanitize_environment()
             .env_remove(env::RUSTFLAGS)
             .current_dir(&package.root)
-            .args(["--release", "--target-dir", &target_dir.to_string_lossy()])
+            .args([
+                "--release",
+                "--target-dir",
+                &package.target_directory.to_string_lossy(),
+            ])
             .success()?;
 
-        if !env::enabled(env::DYLINT_LINK_ENABLE_COPY_LIBRARY) {
-            let path_with_toolchain = copy_library(
-                &package.library_plain_path(),
-                &package.lib_name,
-                &package.toolchain,
-            )?;
+        let path_with_toolchain = copy_library(
+            &package.library_plain_path(),
+            &package.lib_name,
+            &package.toolchain,
+        )?;
 
-            assert_eq!(path, path_with_toolchain);
-        }
+        assert_eq!(path, path_with_toolchain);
 
         let exists = path
             .try_exists()
@@ -538,6 +544,23 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
 
     dunce::canonicalize(&path)
         .with_context(|| format!("Could not canonicalize `{}`", path.display()))
+}
+
+impl Package {
+    pub fn library_path_with_toolchain(&self) -> PathBuf {
+        library_path_with_toolchain(
+            &self.target_directory,
+            "release",
+            &self.lib_name,
+            &self.toolchain,
+        )
+    }
+
+    pub fn library_plain_path(&self) -> PathBuf {
+        self.target_directory
+            .join("release")
+            .join(library_plain_filename(&self.lib_name))
+    }
 }
 
 // smoelius: `pkg_dir` and `target_short_hash` are based on functions with the same names in

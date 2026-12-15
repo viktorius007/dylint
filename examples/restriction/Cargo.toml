@@ -5,12 +5,11 @@ resolver = "2"
 
 [workspace.dependencies]
 anyhow = "1.0"
-assert_cmd = "2.2"
 camino = "1.2"
 cargo_metadata = "0.23"
-clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "21baba9c10c5d179915cae82e6247bc2337872fb" }
+clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "a6bca75bd8554dc1072dab93bc3d1d11c991cfb3" }
 daggy = "0.9"
-diesel = "2.3"
+diesel = "2.4"
 git2 = "0.21"
 heck = "0.5"
 serde = "1.0"
@@ -22,6 +21,7 @@ toml = "1.2"
 [workspace.lints.clippy]
 nursery = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+missing_panics_doc = "allow"
 option_if_let_else = "allow"
 
 [workspace.lints.rust.unexpected_cfgs]
@@ -35,3 +35,6 @@ libraries = [
     { path = "../testing/clippy" },
     { path = "../restriction/*" },
 ]
+
+[workspace.metadata.rust-analyzer]
+rustc_private = true

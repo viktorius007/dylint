@@ -231,7 +231,7 @@ pub use config::{Error as ConfigError, Result as ConfigResult};
 
 pub const DYLINT_VERSION: &str = "0.1.0";
 
-pub use paste;
+pub use pastey as paste;
 
 #[rustversion::before(2026-08-21)]
 #[doc(hidden)]
@@ -788,7 +788,7 @@ fn early_error(msg: impl Into<rustc_errors::DiagnosticMessage>) -> ! {
 
 #[rustversion::since(2024-03-05)]
 fn early_error(msg: impl Into<rustc_errors::DiagMessage>) -> ! {
-    let handler =
-        rustc_session::EarlyDiagCtxt::new(rustc_session::config::ErrorOutputType::default());
+    #[allow(clippy::default_trait_access)]
+    let handler = rustc_session::EarlyDiagCtxt::new(Default::default());
     handler.early_fatal(msg)
 }

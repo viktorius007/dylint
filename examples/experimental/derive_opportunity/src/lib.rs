@@ -3,6 +3,7 @@
 
 dylint_linting::dylint_library!();
 
+extern crate rustc_attr_ir;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
 extern crate rustc_hir;
@@ -17,12 +18,13 @@ use clippy_utils::{
     ty::{implements_trait, implements_trait_with_env},
 };
 use once_cell::sync::OnceCell;
+use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_errors::Applicability;
-use rustc_hir::{Item, ItemKind, attrs::AttributeKind, def_id::DefId, find_attr};
-use rustc_lint::{LateContext, LateLintPass, LintStore};
+use rustc_hir::{Item, ItemKind, def_id::DefId};
+use rustc_lint::{LateContext, LateLintPass, LintStore, declare_lint, impl_lint_pass};
 use rustc_middle::ty::{self, Upcast};
-use rustc_session::{Session, declare_lint, impl_lint_pass};
+use rustc_session::Session;
 use rustc_span::{ExpnKind, MacroKind, Symbol, sym};
 use serde::Deserialize;
 use std::{cell::RefCell, iter};
@@ -267,49 +269,6 @@ impl<'tcx> DeriveOpportunity<'tcx> {
     }
 }
 
-fn all_params_are_lifetimes(tcx: ty::TyCtxt<'_>, trait_id: DefId) -> bool {
-    iter::once(trait_id)
-        .chain(super_traits_of(tcx, trait_id))
-        .all(|trait_id| {
-            let generics = tcx.generics_of(trait_id);
-            generics.count() == generics.own_params.len()
-                && generics
-                    .own_params
-                    .iter()
-                    .skip(1)
-                    .all(|param| matches!(param.kind, ty::GenericParamDefKind::Lifetime))
-        })
-}
-
-// smoelius: `super_traits_of` is a near carbon copy of the method of the same name here:
-// https://github.com/rust-lang/rust/blob/fbdef58414af2b3469bf4f0f83bb136945414b96/compiler/rustc_middle/src/ty/context.rs#L1582-L1606
-
-/// Computes the def-ids of the transitive supertraits of `trait_def_id`. This (intentionally) does
-/// not compute the full elaborated super-predicates but just the set of def-ids. It is used to
-/// identify which traits may define a given associated type to help avoid cycle errors. Returns a
-/// `DefId` iterator.
-fn super_traits_of(tcx: ty::TyCtxt<'_>, trait_def_id: DefId) -> impl Iterator<Item = DefId> + '_ {
-    let mut set = FxHashSet::default();
-    let mut stack = vec![trait_def_id];
-
-    set.insert(trait_def_id);
-
-    iter::from_fn(move || -> Option<DefId> {
-        let trait_did = stack.pop()?;
-        let generic_predicates = tcx.explicit_super_clauses_of(trait_did);
-
-        for (predicate, _) in generic_predicates.skip_binder() {
-            if let ty::ClauseKind::Trait(data) = predicate.kind().skip_binder()
-                && set.insert(data.def_id())
-            {
-                stack.push(data.def_id());
-            }
-        }
-
-        Some(trait_did)
-    })
-}
-
 /// Determines whether `trait_id` is derivable by checking whether any of its _known_ impls is
 /// derived. (smoelius: Not ideal, but it's the best I've got for now.)
 fn is_derivable(cx: &LateContext<'_>, trait_id: DefId) -> Option<Macro> {
@@ -329,11 +288,7 @@ fn is_derived(cx: &LateContext<'_>, def_id: DefId) -> Option<Macro> {
         && matches!(outer.kind, ExpnKind::Macro(MacroKind::Derive, _))
     {
         let macro_def_id = outer.macro_def_id.unwrap();
-        if find_attr!(
-            cx.tcx,
-            macro_def_id,
-            AttributeKind::RustcBuiltinMacro { .. }
-        ) {
+        if find_attr!(cx.tcx, macro_def_id, RustcBuiltinMacro { .. }) {
             // smoelius: I'm not sure whether `SyntaxExtension::builtin_name` would be the right
             // thing to use here; regardless, I can't figure out how to retrieve that data:
             // https://github.com/rust-lang/rust/blob/d651fa78cefecefa87fa3d7dc1e1389d275afb63/compiler/rustc_expand/src/base.rs#L729-L731
@@ -385,11 +340,11 @@ fn typing_env_with_bounds(tcx: ty::TyCtxt<'_>, did: DefId, trait_id: DefId) -> t
         .map(|p| (p, matches!(p.kind, ty::GenericParamDefKind::Type { .. })))
         .collect::<Vec<_>>();
 
-    let ty_predicates = tcx.clauses_of(did).clauses;
-    for (p, _) in ty_predicates {
-        if let ty::ClauseKind::Trait(p) = p.kind().skip_binder()
-            && p.trait_ref.def_id == trait_id
-            && let ty::Param(self_ty) = p.trait_ref.self_ty().kind()
+    let ty_clauses = tcx.clauses_of(did).clauses;
+    for (clause, _) in ty_clauses {
+        if let ty::ClauseKind::Trait(trait_clause) = clause.kind().skip_binder()
+            && trait_clause.trait_ref.def_id == trait_id
+            && let ty::Param(self_ty) = trait_clause.trait_ref.self_ty().kind()
         {
             // Flag types which already have a bound.
             params[self_ty.index as usize].1 = false;
@@ -397,23 +352,18 @@ fn typing_env_with_bounds(tcx: ty::TyCtxt<'_>, did: DefId, trait_id: DefId) -> t
     }
 
     let param_env = ty::ParamEnv::new(
-        tcx.mk_clauses_from_iter(
-            ty_predicates.iter().map(|&(p, _)| p).chain(
-                params
-                    .iter()
-                    .filter(|&&(_, needs_bound)| needs_bound)
-                    .map(|&(param, _)| {
-                        ty::ClauseKind::Trait(ty::TraitPredicate {
-                            trait_ref: ty::TraitRef::new(
-                                tcx,
-                                trait_id,
-                                [tcx.mk_param_from_def(param)],
-                            ),
-                            polarity: ty::PredicatePolarity::Positive,
-                        })
-                        .upcast(tcx)
-                    }),
-            ),
+        tcx,
+        ty_clauses.iter().map(|&(clause, _)| clause).chain(
+            params
+                .iter()
+                .filter(|&&(_, needs_bound)| needs_bound)
+                .map(|&(param, _)| {
+                    ty::ClauseKind::Trait(ty::TraitClause {
+                        trait_ref: ty::TraitRef::new(tcx, trait_id, [tcx.mk_param_from_def(param)]),
+                        polarity: ty::ClausePolarity::Positive,
+                    })
+                    .upcast(tcx)
+                }),
         ),
     );
     ty::TypingEnv::new(param_env, ty::TypingMode::non_body_analysis())
@@ -431,6 +381,49 @@ impl Macro {
                 .join("::"),
         }
     }
+}
+
+fn all_params_are_lifetimes(tcx: ty::TyCtxt<'_>, trait_id: DefId) -> bool {
+    iter::once(trait_id)
+        .chain(super_traits_of(tcx, trait_id))
+        .all(|trait_id| {
+            let generics = tcx.generics_of(trait_id);
+            generics.count() == generics.own_params.len()
+                && generics
+                    .own_params
+                    .iter()
+                    .skip(1)
+                    .all(|param| matches!(param.kind, ty::GenericParamDefKind::Lifetime))
+        })
+}
+
+// smoelius: `super_traits_of` is a near carbon copy of the method of the same name here:
+// https://github.com/rust-lang/rust/blob/fbdef58414af2b3469bf4f0f83bb136945414b96/compiler/rustc_middle/src/ty/context.rs#L1582-L1606
+
+/// Computes the def-ids of the transitive supertraits of `trait_def_id`. This (intentionally) does
+/// not compute the full elaborated super-clauses but just the set of def-ids. It is used to
+/// identify which traits may define a given associated type to help avoid cycle errors. Returns a
+/// `DefId` iterator.
+fn super_traits_of(tcx: ty::TyCtxt<'_>, trait_def_id: DefId) -> impl Iterator<Item = DefId> + '_ {
+    let mut set = FxHashSet::default();
+    let mut stack = vec![trait_def_id];
+
+    set.insert(trait_def_id);
+
+    iter::from_fn(move || -> Option<DefId> {
+        let trait_did = stack.pop()?;
+        let super_clauses = tcx.explicit_super_clauses_of(trait_did);
+
+        for (clause, _) in super_clauses.skip_binder() {
+            if let ty::ClauseKind::Trait(data) = clause.kind().skip_binder()
+                && set.insert(data.def_id())
+            {
+                stack.push(data.def_id());
+            }
+        }
+
+        Some(trait_did)
+    })
 }
 
 #[test]

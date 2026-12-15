@@ -1,6 +1,6 @@
 [package]
 name = "abs_home_path"
-version = "6.4.0"
+version = "6.6.0"
 authors = ["Samuel E. Moelius III <sam@moeli.us>"]
 description = "A lint to check for string literals that are absolute paths into the user's home directory"
 edition = "2024"
@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 clippy_utils = { workspace = true }
 once_cell = { workspace = true }
 
-dylint_internal = { path = "../../../internal", features = ["home", "testing"] }
+dylint_internal = { path = "../../../internal", features = ["testing"] }
 dylint_linting = { path = "../../../utils/linting" }
 
 [dev-dependencies]

@@ -1,4 +1,4 @@
-use crate::{clone, env, git2::Repository};
+use crate::{clone, env, git2::Repository, home};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{cell::RefCell, env::var_os, path::PathBuf, rc::Rc};
 use tempfile::{TempDir, tempdir};
@@ -24,7 +24,7 @@ pub fn clippy_repository(quiet: bool) -> Result<Rc<Repository>> {
                 "{} must not be empty",
                 env::DYLINT_CLIPPY_REPO
             );
-            let path = PathBuf::from(path);
+            let path = home::expand_leading_tilde(&PathBuf::from(path))?;
             ensure!(
                 path.is_absolute(),
                 "DYLINT_CLIPPY_REPO contains `{}`, which is not absolute",
@@ -75,13 +75,6 @@ mod tests {
 
     const DYLINT_TEST_REPOSITORY: &str = "DYLINT_TEST_REPOSITORY";
 
-    #[cfg_attr(
-        dylint_lib = "general",
-        allow(
-            non_thread_safe_call_in_test,
-            reason = "All writes use a private temporary directory"
-        )
-    )]
     #[test]
     fn supplied_repository() {
         if var_os(DYLINT_TEST_REPOSITORY).is_some() {
@@ -128,13 +121,6 @@ mod tests {
         run_child(dir.path(), "supplied_repository");
     }
 
-    #[cfg_attr(
-        dylint_lib = "general",
-        allow(
-            non_thread_safe_call_in_test,
-            reason = "All writes use a private temporary directory"
-        )
-    )]
     #[test]
     fn invalid_supplied_repository() {
         if var_os(DYLINT_TEST_REPOSITORY).is_some() {

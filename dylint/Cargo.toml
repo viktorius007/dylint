@@ -1,6 +1,6 @@
 [package]
 name = "dylint"
-version = "6.4.0"
+version = "6.6.0"
 authors = ["Samuel E. Moelius III <sam@moeli.us>"]
 description = "A tool for running Rust lints from dynamic libraries"
 edition = "2024"
@@ -18,6 +18,7 @@ cargo_metadata = { workspace = true }
 chrono = { workspace = true, optional = true }
 dunce = { workspace = true }
 fs_extra = { workspace = true, optional = true }
+git2 = { workspace = true, optional = true }
 glob = { workspace = true, optional = true }
 heck = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
@@ -41,7 +42,7 @@ toml = { workspace = true }
 url = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 
-dylint_internal = { version = "=6.4.0", path = "../internal", features = [
+dylint_internal = { version = "=6.6.0", path = "../internal", features = [
     "config",
     "git",
     "link",
@@ -57,14 +58,14 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [build-dependencies]
-dylint_internal = { version = "=6.4.0", path = "../internal", features = [
+dylint_internal = { version = "=6.6.0", path = "../internal", features = [
     "cargo",
 ] }
 
 [dev-dependencies]
 env_logger = { workspace = true }
 
-dylint_internal = { version = "=6.4.0", path = "../internal", features = [
+dylint_internal = { version = "=6.6.0", path = "../internal", features = [
     "examples",
 ] }
 
@@ -83,8 +84,8 @@ package_options = [
 __cargo_cli = [
     "cargo-util",
     "cargo-util-schemas",
-    "dylint_internal/home",
     "fs_extra",
+    "git2",
     "glob",
     "hex",
     "rustc-stable-hash",

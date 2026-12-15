@@ -26,8 +26,8 @@ use rustc_index::bit_set::DenseBitSet;
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::ty::{
-    self, ClauseKind, EarlyBinder, FnDef, FnSig, GenericArgsRef, Param, ParamTy,
-    ProjectionPredicate, Ty,
+    self, ClauseKind, EarlyBinder, FnDef, FnSig, GenericArgsRef, Param, ParamTy, ProjectionClause,
+    Ty,
     adjustment::{Adjust, Adjustment, AutoBorrow},
 };
 use rustc_span::symbol::Symbol;
@@ -412,7 +412,6 @@ mod ui {
         assert_eq!(combined_watchlist.len(), coverage_lines.len());
     }
 
-    #[cfg_attr(dylint_lib = "general", expect(non_thread_safe_call_in_test))]
     #[test]
     fn check_inherents() {
         let _lock = MUTEX.lock().unwrap();
@@ -425,6 +424,16 @@ mod ui {
         write(tempdir.path().join("main.rs"), "fn main() {}").unwrap();
 
         dylint_testing::ui_test(env!("CARGO_PKG_NAME"), &tempdir);
+    }
+
+    #[test]
+    fn false_positive() {
+        let _lock = MUTEX.lock().unwrap();
+
+        assert!(!enabled("COVERAGE"));
+        assert!(!enabled("CHECK_INHERENTS"));
+
+        dylint_testing::ui_test(env!("CARGO_PKG_NAME"), "ui/false_positive");
     }
 
     #[test]
@@ -479,6 +488,22 @@ mod ui {
     }
 }
 
+fn ancestor_addr_of_mutabilities<'tcx>(
+    cx: &LateContext<'tcx>,
+    mut expr: &'tcx Expr<'tcx>,
+) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Vec<Mutability>)> {
+    let mut mutabilities = Vec::new();
+    while let Some(parent) = get_parent_expr(cx, expr) {
+        if let ExprKind::AddrOf(BorrowKind::Ref, mutability, _) = parent.kind {
+            mutabilities.push(mutability);
+            expr = parent;
+        } else {
+            return Some((parent, expr, mutabilities));
+        }
+    }
+    None
+}
+
 // smoelius: `get_callee_generic_args_and_args` was copied from:
 // https://github.com/rust-lang/rust-clippy/blob/d6d530fd0b92ccec4a22e69cdebe6c4c942c8166/clippy_lints/src/methods/unnecessary_to_owned.rs#L321-L350
 
@@ -509,159 +534,6 @@ fn get_callee_generic_args_and_args<'tcx>(
     {
         let generic_args = cx.typeck_results().node_args(expr.hir_id);
         return Some((method_def_id, generic_args, Some(recv), args));
-    }
-    None
-}
-
-// smoelius: `inner_arg_implements_traits` is based on `needless_borrow_impl_arg_position` from:
-// https://github.com/rust-lang/rust-clippy/blob/c419d0a8b538de6000226cc54a2f18a03bbd31d6/clippy_lints/src/dereference.rs#L994-L1122
-fn inner_arg_implements_traits<'tcx>(
-    cx: &LateContext<'tcx>,
-    callee_def_id: DefId,
-    fn_sig: FnSig<'tcx>,
-    generic_args_with_expr_ty: GenericArgsRef<'tcx>,
-    arg_index: usize,
-    param_ty: ParamTy,
-    new_ty: Ty<'tcx>,
-) -> bool {
-    let destruct_trait_def_id = cx.tcx.lang_items().destruct_trait();
-    let sized_trait_def_id = cx.tcx.lang_items().sized_trait();
-
-    let predicates = cx.tcx.param_env(callee_def_id).caller_bounds();
-    let projection_predicates = predicates
-        .iter()
-        .filter_map(|predicate| {
-            if let ClauseKind::Projection(projection_predicate) = predicate.kind().skip_binder() {
-                Some(projection_predicate)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-
-    // If no traits were found, or only the `Destruct`, `Sized`, or `Any` traits were found, return.
-    if predicates
-        .iter()
-        .filter_map(|predicate| {
-            if let ClauseKind::Trait(trait_predicate) = predicate.kind().skip_binder()
-                && trait_predicate.trait_ref.self_ty() == param_ty.to_ty(cx.tcx)
-            {
-                Some(trait_predicate.trait_ref.def_id)
-            } else {
-                None
-            }
-        })
-        .all(|trait_def_id| {
-            Some(trait_def_id) == destruct_trait_def_id
-                || Some(trait_def_id) == sized_trait_def_id
-                || cx.tcx.is_diagnostic_item(sym::Any, trait_def_id)
-        })
-    {
-        return false;
-    }
-
-    let mut substs_with_new_ty = generic_args_with_expr_ty.to_vec();
-
-    if !replace_types(
-        cx,
-        param_ty,
-        new_ty,
-        fn_sig,
-        arg_index,
-        &projection_predicates,
-        &mut substs_with_new_ty,
-    ) {
-        return false;
-    }
-
-    predicates.iter().all(|predicate| {
-        let predicate = EarlyBinder::bind(cx.tcx, predicate)
-            .instantiate(cx.tcx, substs_with_new_ty.as_slice())
-            .skip_norm_wip();
-        let obligation = Obligation::new(cx.tcx, ObligationCause::dummy(), cx.param_env, predicate);
-        cx.tcx
-            .infer_ctxt()
-            .build(cx.typing_mode())
-            .predicate_must_hold_modulo_regions(&obligation)
-    })
-}
-
-// smoelius: `replace_types` was copied from:
-// https://github.com/rust-lang/rust-clippy/blob/cf8a67d9ad81547895ec986f8bcb17e912037c38/clippy_lints/src/dereference.rs#L1295-L1349
-
-#[cfg_attr(
-    dylint_lib = "inconsistent_qualification",
-    expect(inconsistent_qualification)
-)]
-// Iteratively replaces `param_ty` with `new_ty` in `substs`, and similarly for each resulting
-// projected type that is a type parameter. Returns `false` if replacing the types would have an
-// effect on the function signature beyond substituting `new_ty` for `param_ty`.
-// See: https://github.com/rust-lang/rust-clippy/pull/9136#discussion_r927212757
-fn replace_types<'tcx>(
-    cx: &LateContext<'tcx>,
-    param_ty: ParamTy,
-    new_ty: Ty<'tcx>,
-    fn_sig: FnSig<'tcx>,
-    arg_index: usize,
-    projection_predicates: &[ProjectionPredicate<'tcx>],
-    substs: &mut [ty::GenericArg<'tcx>],
-) -> bool {
-    let mut replaced = DenseBitSet::new_empty(substs.len());
-
-    let mut deque = VecDeque::with_capacity(substs.len());
-    deque.push_back((param_ty, new_ty));
-
-    while let Some((param_ty, new_ty)) = deque.pop_front() {
-        // If `replaced.is_empty()`, then `param_ty` and `new_ty` are those initially passed in.
-        if !fn_sig.inputs_and_output.iter().enumerate().all(|(i, ty)| {
-            (replaced.is_empty() && i == arg_index) || !ty.contains(param_ty.to_ty(cx.tcx))
-        }) {
-            return false;
-        }
-
-        substs[param_ty.index as usize] = ty::GenericArg::from(new_ty);
-
-        // The `replaced.insert(...)` check provides some protection against infinite loops.
-        if replaced.insert(param_ty.index) {
-            for projection_predicate in projection_predicates {
-                if projection_predicate.projection_term.self_ty() == param_ty.to_ty(cx.tcx)
-                    && let Some(term_ty) = projection_predicate.term.as_type()
-                    && let ty::Param(term_param_ty) = term_ty.kind()
-                {
-                    let projection = projection_predicate
-                        .projection_term
-                        .with_replaced_self_ty(cx.tcx, new_ty)
-                        .expect_ty()
-                        .to_ty(cx.tcx, ty::IsRigid::No);
-
-                    if let Ok(projected_ty) = cx.tcx.try_normalize_erasing_regions(
-                        cx.typing_env(),
-                        ty::Unnormalized::new_wip(projection),
-                    ) && substs[term_param_ty.index as usize]
-                        != ty::GenericArg::from(projected_ty)
-                    {
-                        deque.push_back((*term_param_ty, projected_ty));
-                    }
-                }
-            }
-        }
-    }
-
-    true
-}
-
-fn ancestor_addr_of_mutabilities<'tcx>(
-    cx: &LateContext<'tcx>,
-    mut expr: &'tcx Expr<'tcx>,
-) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Vec<Mutability>)> {
-    let mut mutabilities = Vec::new();
-    while let Some(parent) = get_parent_expr(cx, expr) {
-        if let ExprKind::AddrOf(BorrowKind::Ref, mutability, _) = parent.kind {
-            mutabilities.push(mutability);
-            expr = parent;
-        } else {
-            return Some((parent, expr, mutabilities));
-        }
     }
     None
 }
@@ -726,6 +598,148 @@ fn build_ty_and_refs_prefix<'tcx>(
         refs_prefix = "&".to_owned() + mutability.prefix_str() + &refs_prefix;
     }
     (ty, refs_prefix)
+}
+
+// smoelius: `inner_arg_implements_traits` is based on `needless_borrow_impl_arg_position` from:
+// https://github.com/rust-lang/rust-clippy/blob/c419d0a8b538de6000226cc54a2f18a03bbd31d6/clippy_lints/src/dereference.rs#L994-L1122
+fn inner_arg_implements_traits<'tcx>(
+    cx: &LateContext<'tcx>,
+    callee_def_id: DefId,
+    fn_sig: FnSig<'tcx>,
+    generic_args_with_expr_ty: GenericArgsRef<'tcx>,
+    arg_index: usize,
+    param_ty: ParamTy,
+    new_ty: Ty<'tcx>,
+) -> bool {
+    let destruct_trait_def_id = cx.tcx.lang_items().destruct_trait();
+    let sized_trait_def_id = cx.tcx.lang_items().sized_trait();
+
+    let mut clauses = cx.tcx.param_env(callee_def_id).caller_bounds();
+    let projection_clauses = clauses
+        .clone()
+        .filter_map(|clause| {
+            if let ClauseKind::Projection(projection_clause) = clause.kind().skip_binder() {
+                Some(projection_clause)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // If no traits were found, or only the `Destruct`, `Sized`, or `Any` traits were found, return.
+    if clauses
+        .clone()
+        .filter_map(|clause| {
+            if let ClauseKind::Trait(trait_clause) = clause.kind().skip_binder()
+                && trait_clause.trait_ref.self_ty() == param_ty.to_ty(cx.tcx)
+            {
+                Some(trait_clause.trait_ref.def_id)
+            } else {
+                None
+            }
+        })
+        .all(|trait_def_id| {
+            Some(trait_def_id) == destruct_trait_def_id
+                || Some(trait_def_id) == sized_trait_def_id
+                || cx.tcx.is_diagnostic_item(sym::Any, trait_def_id)
+        })
+    {
+        return false;
+    }
+
+    let mut substs_with_new_ty = generic_args_with_expr_ty.to_vec();
+
+    if !replace_types(
+        cx,
+        param_ty,
+        new_ty,
+        fn_sig,
+        arg_index,
+        &projection_clauses,
+        &mut substs_with_new_ty,
+    ) {
+        return false;
+    }
+
+    clauses.all(|clause| {
+        let instantiated_clause = EarlyBinder::bind(cx.tcx, clause)
+            .instantiate(cx.tcx, substs_with_new_ty.as_slice())
+            .skip_norm_wip();
+        let obligation = Obligation::new(
+            cx.tcx,
+            ObligationCause::dummy(),
+            cx.param_env,
+            instantiated_clause,
+        );
+        cx.tcx
+            .infer_ctxt()
+            .build(cx.typing_mode())
+            .predicate_must_hold_modulo_regions(&obligation)
+    })
+}
+
+// smoelius: `replace_types` was copied from:
+// https://github.com/rust-lang/rust-clippy/blob/cf8a67d9ad81547895ec986f8bcb17e912037c38/clippy_lints/src/dereference.rs#L1295-L1349
+
+#[cfg_attr(
+    dylint_lib = "inconsistent_qualification",
+    expect(inconsistent_qualification)
+)]
+// Iteratively replaces `param_ty` with `new_ty` in `substs`, and similarly for each resulting
+// projected type that is a type parameter. Returns `false` if replacing the types would have an
+// effect on the function signature beyond substituting `new_ty` for `param_ty`.
+// See: https://github.com/rust-lang/rust-clippy/pull/9136#discussion_r927212757
+fn replace_types<'tcx>(
+    cx: &LateContext<'tcx>,
+    param_ty: ParamTy,
+    new_ty: Ty<'tcx>,
+    fn_sig: FnSig<'tcx>,
+    arg_index: usize,
+    projection_clauses: &[ProjectionClause<'tcx>],
+    substs: &mut [ty::GenericArg<'tcx>],
+) -> bool {
+    let mut replaced = DenseBitSet::new_empty(substs.len());
+
+    let mut deque = VecDeque::with_capacity(substs.len());
+    deque.push_back((param_ty, new_ty));
+
+    while let Some((param_ty, new_ty)) = deque.pop_front() {
+        // If `replaced.is_empty()`, then `param_ty` and `new_ty` are those initially passed in.
+        if !fn_sig.inputs_and_output.iter().enumerate().all(|(i, ty)| {
+            (replaced.is_empty() && i == arg_index) || !ty.contains(param_ty.to_ty(cx.tcx))
+        }) {
+            return false;
+        }
+
+        substs[param_ty.index as usize] = ty::GenericArg::from(new_ty);
+
+        // The `replaced.insert(...)` check provides some protection against infinite loops.
+        if replaced.insert(param_ty.index) {
+            for projection_clause in projection_clauses {
+                if projection_clause.projection_term.self_ty() == param_ty.to_ty(cx.tcx)
+                    && let Some(term_ty) = projection_clause.term.as_type()
+                    && let ty::Param(term_param_ty) = term_ty.kind()
+                {
+                    let projection = projection_clause
+                        .projection_term
+                        .with_replaced_self_ty(cx.tcx, new_ty)
+                        .expect_ty()
+                        .to_ty(cx.tcx, ty::IsRigid::No);
+
+                    if let Ok(projected_ty) = cx.tcx.try_normalize_erasing_regions(
+                        cx.typing_env(),
+                        ty::Unnormalized::new_wip(projection),
+                    ) && substs[term_param_ty.index as usize]
+                        != ty::GenericArg::from(projected_ty)
+                    {
+                        deque.push_back((*term_param_ty, projected_ty));
+                    }
+                }
+            }
+        }
+    }
+
+    true
 }
 
 #[must_use]

@@ -15,7 +15,7 @@
 //! ```rust,ignore
 //! #[test]
 //! fn ui() {
-//!     dylint_testing::ui_test(env!("CARGO_PKG_NAME"), "ui");
+//!     dylint_testing::ui_test(env!("CARGO_CRATE_NAME"), "ui");
 //! }
 //! ```
 //!
@@ -233,9 +233,7 @@ fn run_example_test(
         )
     })?;
     for extension in ["fixed", "stderr", "stdout"] {
-        copy_with_extension(&target.src_path, &to, extension)
-            .map(|_| ())
-            .unwrap_or_default();
+        let _ = copy_with_extension(&target.src_path, &to, extension);
     }
 
     let mut config = config.clone();

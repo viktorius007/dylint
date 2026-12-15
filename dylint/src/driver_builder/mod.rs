@@ -1,12 +1,13 @@
 use crate::{error::warn, opts};
 use anyhow::{Context, Result, anyhow, ensure};
 use dylint_internal::{
-    CommandExt, cargo, driver as dylint_driver, env,
+    CommandExt, cargo, driver as dylint_driver, env, home,
     rustup::{SanitizeEnvironment, toolchain_path},
 };
 use semver::Version;
 use std::{
-    env::{consts, home_dir},
+    env::{consts, home_dir, var_os},
+    ffi::OsString,
     fs::{copy, create_dir_all, rename, write},
     path::{Path, PathBuf},
 };
@@ -46,7 +47,7 @@ pub fn main() -> Result<()> {
     allow(question_mark_in_expression)
 )]
 pub fn get(opts: &opts::Dylint, toolchain: &str) -> Result<PathBuf> {
-    let dylint_drivers = dylint_drivers()?;
+    let dylint_drivers = dylint_drivers(opts)?;
 
     let driver_dir = dylint_drivers.join(toolchain);
     if !driver_dir.is_dir() {
@@ -66,14 +67,20 @@ pub fn get(opts: &opts::Dylint, toolchain: &str) -> Result<PathBuf> {
     Ok(driver)
 }
 
-fn dylint_drivers() -> Result<PathBuf> {
+fn dylint_drivers(opts: &opts::Dylint) -> Result<PathBuf> {
+    #[allow(deprecated)]
     if let Ok(dylint_driver_path) = env::var(env::DYLINT_DRIVER_PATH) {
+        warn(
+            opts,
+            "`DYLINT_DRIVER_PATH` is deprecated; set `DYLINT_HOME` to relocate the drivers \
+             directory to `$DYLINT_HOME/drivers`",
+        );
         let dylint_drivers = Path::new(&dylint_driver_path);
         ensure!(dylint_drivers.is_dir());
         Ok(dylint_drivers.to_path_buf())
     } else {
-        let home = home_dir().ok_or_else(|| anyhow!("Could not find HOME directory"))?;
-        let dylint_drivers = Path::new(&home).join(".dylint_drivers");
+        let dylint_home = var_os(env::DYLINT_HOME);
+        let dylint_drivers = dylint_drivers_default(dylint_home)?;
         if !dylint_drivers.is_dir() {
             create_dir_all(&dylint_drivers).with_context(|| {
                 format!(
@@ -87,6 +94,21 @@ fn dylint_drivers() -> Result<PathBuf> {
             })?;
         }
         Ok(dylint_drivers)
+    }
+}
+
+fn dylint_drivers_default(dylint_home: Option<OsString>) -> Result<PathBuf> {
+    if let Some(path) = dylint_home {
+        let path = home::expand_leading_tilde(&PathBuf::from(path))?;
+        ensure!(
+            path.is_absolute(),
+            "DYLINT_HOME contains `{}`, which is not absolute",
+            path.display()
+        );
+        Ok(path.join("drivers"))
+    } else {
+        let home = home_dir().ok_or_else(|| anyhow!("Could not find HOME directory"))?;
+        Ok(home.join(".dylint_drivers"))
     }
 }
 
@@ -159,7 +181,6 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
     let lock = flock::lock_path(driver_dir)
         .with_context(|| format!("Could not lock `{}`", driver_dir.display()))?;
 
-    #[cfg_attr(dylint_lib = "general", allow(non_thread_safe_call_in_test))]
     copy(&binary, &named_temp_file).with_context(|| {
         format!(
             "Could not copy `{binary}` to `{}`",
@@ -188,7 +209,6 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
 }
 
 // smoelius: `package` is a temporary directory. So there should be no race here.
-#[cfg_attr(dylint_lib = "general", allow(non_thread_safe_call_in_test))]
 fn initialize(toolchain: &str, package: &Path) -> Result<()> {
     let version_spec = concat!("version = \"=", env!("CARGO_PKG_VERSION"), "\"");
 
@@ -248,6 +268,43 @@ components = ["llvm-tools-preview", "rustc-dev"]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dylint_drivers_default_without_dylint_home() {
+        assert_eq!(
+            home_dir().unwrap().join(".dylint_drivers"),
+            dylint_drivers_default(None).unwrap()
+        );
+    }
+
+    #[test]
+    fn dylint_drivers_in_dylint_home() {
+        let tempdir = tempdir().unwrap();
+        assert_eq!(
+            tempdir.path().join("drivers"),
+            dylint_drivers_default(Some(tempdir.path().into())).unwrap()
+        );
+    }
+
+    #[test]
+    fn dylint_drivers_in_tilde_home() {
+        assert_eq!(
+            home_dir().unwrap().join(".dylint/drivers"),
+            dylint_drivers_default(Some("~/.dylint".into())).unwrap()
+        );
+    }
+
+    #[test]
+    fn dylint_home_must_be_absolute() {
+        for path in ["", "relative/path"] {
+            assert_eq!(
+                format!("DYLINT_HOME contains `{path}`, which is not absolute"),
+                dylint_drivers_default(Some(path.into()))
+                    .unwrap_err()
+                    .to_string()
+            );
+        }
+    }
 
     // smoelius: `tempdir` is a temporary directory. So there should be no race here.
     #[cfg_attr(dylint_lib = "general", allow(non_thread_safe_call_in_test))]

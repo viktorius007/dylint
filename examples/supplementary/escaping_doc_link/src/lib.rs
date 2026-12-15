@@ -3,7 +3,7 @@
 #![cfg_attr(dylint_lib = "supplementary", allow(nonexistent_path_in_comment))]
 #![warn(unused_extern_crates)]
 
-extern crate rustc_hir;
+extern crate rustc_attr_ir;
 extern crate rustc_resolve;
 extern crate rustc_span;
 
@@ -11,7 +11,7 @@ use cargo_metadata::{Metadata, MetadataCommand};
 use clippy_utils::diagnostics::span_lint;
 use once_cell::sync::OnceCell;
 use pulldown_cmark::{Options, Parser};
-use rustc_hir::Attribute;
+use rustc_attr_ir::Attribute;
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_resolve::rustdoc::{DocFragment, add_doc_fragment, attrs_to_doc_fragments};
 use rustc_span::RealFileName;
@@ -127,17 +127,6 @@ impl EscapingDocLink {
     }
 }
 
-// smoelius: `assemble_doc_fragments` is based on code from Clippy's `doc-markdown` lint:
-// https://github.com/rust-lang/rust-clippy/blob/e88a556124189e3ee23841238252b3831b3af966/clippy_lints/src/doc.rs#L483-L487
-fn assemble_doc_fragments(fragments: impl IntoIterator<Item = DocFragment>) -> String {
-    let mut doc = String::new();
-    for fragment in fragments {
-        add_doc_fragment(&mut doc, &fragment);
-    }
-    doc.pop();
-    doc
-}
-
 fn find_package<'a>(metadata: &'a Metadata, source_dir: &Path) -> Option<&'a Path> {
     metadata.packages.iter().fold(None, |closest_dir, package| {
         if let Some(manifest_dir) = package.manifest_path.parent() {
@@ -158,6 +147,17 @@ fn find_package<'a>(metadata: &'a Metadata, source_dir: &Path) -> Option<&'a Pat
             closest_dir
         }
     })
+}
+
+// smoelius: `assemble_doc_fragments` is based on code from Clippy's `doc-markdown` lint:
+// https://github.com/rust-lang/rust-clippy/blob/e88a556124189e3ee23841238252b3831b3af966/clippy_lints/src/doc.rs#L483-L487
+fn assemble_doc_fragments(fragments: impl IntoIterator<Item = DocFragment>) -> String {
+    let mut doc = String::new();
+    for fragment in fragments {
+        add_doc_fragment(&mut doc, &fragment);
+    }
+    doc.pop();
+    doc
 }
 
 fn absolutize(base: &Path, path: &Path, normalize: bool) -> PathBuf {

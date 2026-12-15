@@ -13,6 +13,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  DYLINT_CLIPPY_REPO: ${{ github.workspace }}/submodules/rust-clippy
+  DYLINT_HOME: ~/.dylint
+  DYLINT_LIBRARIES_DIR: ~/.dylint/libraries
 
 permissions:
   contents: read
@@ -28,8 +31,38 @@ jobs:
       - id: main
         uses: trailofbits/check-up-to-dateness@v2
 
-  test:
+  # Deciding which packages to test before the matrix is expanded avoids starting jobs
+  # for the expensive tests only for them to exit immediately.
+  packages:
     needs: [check-up-to-dateness]
+
+    if: needs.check-up-to-dateness.outputs.is-up-to-date != 'true'
+
+    runs-on: ubuntu-latest
+
+    outputs:
+      packages: ${{ steps.packages.outputs.packages }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: packages
+        run: |
+          PACKAGES='["cargo-dylint", "dylint_examples", "other"]'
+          if [[ '${{ github.event_name }}' = 'schedule' || '${{ github.event_name }}' = 'workflow_dispatch' ]] ||
+            git diff --name-only ${{ github.event.pull_request.base.sha }} | grep -w 'expensive'
+          then
+            PACKAGES='["cargo-dylint", "dylint_examples", "expensive-auto_correct", "expensive-alpine", "expensive-boundary_toolchains", "expensive-custom_toolchain", "other"]'
+          fi
+          echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+
+  test:
+    # Name jobs by environment and package only, rather than by every value in the matrix entry.
+    name: test (${{ matrix.environment }}, ${{ matrix.package }})
+
+    needs: [check-up-to-dateness, packages]
 
     if: needs.check-up-to-dateness.outputs.is-up-to-date != 'true'
 
@@ -37,19 +70,33 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         environment: [ubuntu-latest, macos-latest, windows-latest]
-        package:
-          [
-            cargo-dylint,
-            dylint_examples,
-            expensive-auto_correct,
-            expensive-alpine,
-            expensive-boundary_toolchains,
-            expensive-custom_toolchain,
-            other,
-          ]
+        package: ${{ fromJSON(needs.packages.outputs.packages) }}
+        # Per-suite setup. Every job installs `cargo-nested`; the other tools are installed only
+        # for the suites whose tests use them.
         include:
+          - tools:
+              - cargo-nested
+          - package: dylint_examples
+            rustfmt: true
           - environment: ubuntu-latest
             package: cargo-dylint-ci
+            tools:
+              - cargo-hack
+              - cargo-license
+              - cargo-msrv
+              - cargo-nested
+              - cargo-rdme
+              - cargo-supply-chain
+              - cargo-udeps
+              - cargo-unmaintained
+              - rustdoc-prettier
+            prettier: true
+            rustfmt: true
+            rdme-toolchain: true
+          - environment: ubuntu-latest
+            package: cargo-dylint-markdown-link-check
+            tools:
+              - cargo-nested
 
     runs-on: ${{ matrix.environment }}
 
@@ -61,6 +108,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          submodules: true
 
       # smoelius: The `nightly_toolchain` test makes sense only if the nightly driver is cached.
       - uses: actions/cache@v6
@@ -71,8 +119,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             ~/.cargo/git/checkouts/
-            ~/.dylint_drivers/
-            target/dylint/libraries/
+            ~/.dylint/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Rustup
@@ -81,25 +128,9 @@ jobs:
       - name: Install dylint-link
         run: cargo install --path ./dylint-link --features=__copy_library_disabled_by_default --force
 
-      - uses: taiki-e/install-action@v2.90.3
+      - uses: taiki-e/install-action@v2.90.19
         with:
-          tool: cargo-hack, cargo-nested, cargo-udeps
-
-      - name: Install tools
-        run: |
-          rustup install nightly
-          rustup component add rustfmt --toolchain nightly
-          npm install -g prettier
-
-      - name: Install CI tools
-        if: ${{ matrix.package == 'cargo-dylint-ci' }}
-        run: |
-          cargo install cargo-license        || true
-          cargo install cargo-msrv --locked  || true
-          cargo install cargo-rdme           || true
-          cargo install cargo-supply-chain   || true
-          cargo install cargo-unmaintained   || true
-          cargo install rustdoc-prettier     || true
+          tool: ${{ join(matrix.tools, ', ') }}
 
       - name: Free up space on Ubuntu
         if: ${{ matrix.environment == 'ubuntu-latest' }}
@@ -127,11 +158,22 @@ jobs:
           rm -rfv /c/ghcup/ghc                       | grep . >/dev/null
           rm -rfv /c/rtools*                         | grep . >/dev/null
 
-      # smoelius: The next step avoids tests having to use `rustup` concurrently. Toolchain
-      # nightly-2026-08-05 is needed for cargo-rdme 2.2.0.
+      - name: Install Prettier
+        if: ${{ matrix.prettier }}
+        run: npm install -g prettier
+
+      - name: Install nightly rustfmt
+        if: ${{ matrix.rustfmt }}
+        run: rustup component add rustfmt --toolchain nightly
+
+      # smoelius: The next step avoids tests having to use `rustup` concurrently.
       - name: Preinstall toolchains
+        run: cargo run -p dylint_internal --bin preinstall-toolchains
+
+      # smoelius: Toolchain nightly-2026-08-05 is needed for cargo-rdme 2.2.0.
+      - name: Install cargo-rdme toolchain
+        if: ${{ matrix.rdme-toolchain }}
         run: |
-          cargo run -p dylint_internal --bin preinstall-toolchains
           rustup toolchain add nightly-2026-08-05
           rustup component add llvm-tools-preview rustc-dev --toolchain nightly-2026-08-05
 
@@ -153,6 +195,9 @@ jobs:
                   cargo test -p scheduled
                 fi
                 ;;
+              cargo-dylint-markdown-link-check)
+                cargo test -p cargo-dylint --test markdown_link_check
+                ;;
               *)
                 exit 1
                 ;;
@@ -161,11 +206,6 @@ jobs:
             PACKAGE=''
             TEST=''
             if [[ '${{ matrix.package }}' =~ ^expensive- ]]; then
-              if [[ '${{ github.event_name }}' != 'schedule' && '${{ github.event_name }}' != 'workflow_dispatch' ]] &&
-                ! git diff --name-only ${{ github.event.pull_request.base.sha }} | grep -w 'expensive'
-              then
-                exit
-              fi
               PACKAGE='expensive'
               TEST='${{ matrix.package }}'
               TEST="--test=${TEST#'expensive-'}"
@@ -199,7 +239,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
   all-checks:
-    needs: [test]
+    needs: [packages, test]
 
     # smoelius: From "Defining prerequisite jobs"
     # (https://docs.github.com/en/actions/using-jobs/using-jobs-in-a-workflow#defining-prerequisite-jobs):

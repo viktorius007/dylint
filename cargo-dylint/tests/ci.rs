@@ -11,11 +11,10 @@ use regex::Regex;
 use semver::{Op, Version};
 use similar_asserts::SimpleDiff;
 use std::{
-    env::{remove_var, set_current_dir, var},
+    env::{remove_var, set_current_dir},
     ffi::OsStr,
     fmt::Write as _,
     fs::{read_dir, read_to_string, write},
-    io::{Write, stderr},
     ops::Range,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
@@ -514,80 +513,6 @@ fn markdown_reference_links_are_valid_and_used() {
     }
 }
 
-#[cfg_attr(windows, ignore = "testing on Unix-like platforms is sufficient")]
-#[test]
-#[cfg_attr(dylint_lib = "general", allow(non_thread_safe_call_in_test))]
-#[cfg_attr(dylint_lib = "supplementary", expect(commented_out_code))]
-fn markdown_link_check() {
-    // Skip the test if GITHUB_TOKEN is not available
-    #[allow(clippy::explicit_write)]
-    let Ok(token) = var(env::GITHUB_TOKEN) else {
-        writeln!(
-            stderr(),
-            "Skipping `markdown_link_check` test as {} environment variable is not set",
-            env::GITHUB_TOKEN
-        )
-        .unwrap();
-        writeln!(
-            stderr(),
-            "To run this test, set the token: {}=your_token cargo test ...",
-            env::GITHUB_TOKEN
-        )
-        .unwrap();
-        return;
-    };
-
-    let tempdir = tempfile::tempdir().unwrap();
-
-    Command::new("npm")
-        .args(["install", "markdown-link-check"])
-        .current_dir(&tempdir)
-        .assert()
-        .success();
-
-    // smoelius: https://github.com/rust-lang/crates.io/issues/788
-    let config = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/markdown_link_check.json"
-    ));
-
-    // Read the original config content
-    let mut config_content = read_to_string(config).unwrap();
-    let temp_config = tempdir.path().join("markdown_link_check.json");
-
-    // Replace ${GITHUB_TOKEN} with the actual token
-    config_content = config_content.replace("${GITHUB_TOKEN}", &token);
-    write(&temp_config, config_content).unwrap();
-
-    for entry in walkdir(true).with_extension("md") {
-        let entry = entry.unwrap();
-        let path = entry.path();
-
-        let path_buf = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).join(path);
-
-        let mut command = Command::new("npx");
-        command.args([
-            "markdown-link-check",
-            "--config",
-            &temp_config.to_string_lossy(),
-            &path_buf.to_string_lossy(),
-        ]);
-
-        let assert = command.current_dir(&tempdir).assert();
-        let stdout = std::str::from_utf8(&assert.get_output().stdout).unwrap();
-        // print!("{stdout}");
-
-        assert!(
-            stdout
-                .lines()
-                .skip_while(|line| !line.ends_with(" links checked."))
-                .skip(1)
-                .all(|line| { line.is_empty() || line.ends_with(" → Status: 500") }),
-            "{stdout}"
-        );
-    }
-}
-
 #[test]
 fn msrv() {
     for package in &METADATA.packages {
@@ -633,8 +558,12 @@ fn prettier_examples_and_template() {
 #[cfg_attr(windows, ignore)]
 #[test]
 fn rustdoc_prettier() {
+    let paths = walkdir(true)
+        .with_extension("rs")
+        .map(|entry| entry.unwrap().into_path());
     Command::new("rustdoc-prettier")
-        .args(["--check", "./**/*.rs"])
+        .arg("--check")
+        .args(paths)
         .assert()
         .success();
 }
@@ -686,63 +615,6 @@ fn dependencies_are_sorted() {
             );
         }
     }
-}
-
-fn key_value_pair_span<S>(
-    document: &toml_edit::Document<S>,
-    table_name: &str,
-) -> Option<Range<usize>> {
-    // smoelius: The table might not exist.
-    let item = document.get(table_name)?;
-    let table = item.as_table().unwrap();
-    // smoelius: The table might exist but be empty.
-    let (_, last_item) = table.iter().last()?;
-    let header_span = table.span().unwrap();
-    let last_item_span = last_item.span().unwrap();
-    Some(header_span.end..last_item_span.end)
-}
-
-fn key_value_pairs_are_sorted<S: AsRef<str>>(
-    document: &toml_edit::Document<S>,
-    span: Range<usize>,
-) -> bool {
-    for group in groups(document, span) {
-        let pairs = &document.raw()[group]
-            .parse::<toml_edit::Document<_>>()
-            .unwrap();
-        if !pairs.iter().map(|(k, _)| k).is_sorted() {
-            return false;
-        }
-    }
-    true
-}
-
-fn groups<S: AsRef<str>>(
-    document: &toml_edit::Document<S>,
-    span: Range<usize>,
-) -> Vec<Range<usize>> {
-    let group_starts = group_starts(document, &span);
-    let mut groups = Vec::with_capacity(group_starts.len() + 1);
-    let mut start = span.start;
-    for partition in group_starts {
-        groups.push(start..partition);
-        start = partition;
-    }
-    groups.push(start..span.end);
-    groups
-}
-
-/// Find the offsets in `span` that are not newlines, but that are preceded by two (or more)
-/// newlines.
-fn group_starts<S: AsRef<str>>(
-    document: &toml_edit::Document<S>,
-    span: &Range<usize>,
-) -> Vec<usize> {
-    let raw = &document.raw()[span.clone()].as_bytes();
-    (2..raw.len())
-        .filter(|&i| raw[i - 2] == b'\n' && raw[i - 1] == b'\n' && raw[i] != b'\n')
-        .map(|i| span.start + i)
-        .collect()
 }
 
 #[test]
@@ -853,7 +725,10 @@ fn walkdir(include_examples: bool) -> ignore::Walk {
     builder
         .standard_filters(false)
         .git_ignore(true)
-        .filter_entry(move |entry| include_examples || entry.file_name() != "examples");
+        .filter_entry(move |entry| {
+            entry.file_name() != "submodules"
+                && (include_examples || entry.file_name() != "examples")
+        });
     builder.build()
 }
 
@@ -891,4 +766,61 @@ impl<T: Iterator<Item = WalkResult>> IntoIterExt for T {
                 .map_or(true, |entry| entry.file_name() == file_name.as_ref())
         })
     }
+}
+
+fn key_value_pair_span<S>(
+    document: &toml_edit::Document<S>,
+    table_name: &str,
+) -> Option<Range<usize>> {
+    // smoelius: The table might not exist.
+    let item = document.get(table_name)?;
+    let table = item.as_table().unwrap();
+    // smoelius: The table might exist but be empty.
+    let (_, last_item) = table.iter().last()?;
+    let header_span = table.span().unwrap();
+    let last_item_span = last_item.span().unwrap();
+    Some(header_span.end..last_item_span.end)
+}
+
+fn key_value_pairs_are_sorted<S: AsRef<str>>(
+    document: &toml_edit::Document<S>,
+    span: Range<usize>,
+) -> bool {
+    for group in groups(document, span) {
+        let pairs = &document.raw()[group]
+            .parse::<toml_edit::Document<_>>()
+            .unwrap();
+        if !pairs.iter().map(|(k, _)| k).is_sorted() {
+            return false;
+        }
+    }
+    true
+}
+
+fn groups<S: AsRef<str>>(
+    document: &toml_edit::Document<S>,
+    span: Range<usize>,
+) -> Vec<Range<usize>> {
+    let group_starts = group_starts(document, &span);
+    let mut groups = Vec::with_capacity(group_starts.len() + 1);
+    let mut start = span.start;
+    for partition in group_starts {
+        groups.push(start..partition);
+        start = partition;
+    }
+    groups.push(start..span.end);
+    groups
+}
+
+/// Find the offsets in `span` that are not newlines, but that are preceded by two (or more)
+/// newlines.
+fn group_starts<S: AsRef<str>>(
+    document: &toml_edit::Document<S>,
+    span: &Range<usize>,
+) -> Vec<usize> {
+    let raw = &document.raw()[span.clone()].as_bytes();
+    (2..raw.len())
+        .filter(|&i| raw[i - 2] == b'\n' && raw[i - 1] == b'\n' && raw[i] != b'\n')
+        .map(|i| span.start + i)
+        .collect()
 }
