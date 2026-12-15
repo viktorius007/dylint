@@ -217,10 +217,10 @@ LL |     let _ = os_string_or_bytes(osstring.clone().into_encoded_bytes());
    |                                                ^^^^^^^^^^^^^^^^^^^^^ help: remove this
 
 warning: the receiver implements the required traits
-  --> $DIR/general.rs:83:46
+  --> $DIR/general.rs:83:28
    |
 LL |     let _ = std::fs::write(PathBuf::from("x").as_mut_os_str(), "");
-   |                                              ^^^^^^^^^^^^^^^^ help: remove this
+   |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `&mut PathBuf::from("x")`
 
 warning: the receiver implements the required traits
   --> $DIR/general.rs:84:32

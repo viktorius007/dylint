@@ -1,0 +1,46 @@
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:8:15
+   |
+LL |     ys.extend(xs.iter());
+   |               ^^^^^^^^^ help: use: `&xs`
+   |
+   = note: `#[warn(unnecessary_conversion_for_trait)]` on by default
+
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:15:19
+   |
+LL |         ys.extend(xs.iter());
+   |                   ^^^^^^^^^ help: use: `&xs`
+
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:21:15
+   |
+LL |     ys.extend((*xs).iter());
+   |               ^^^^^^^^^^^^ help: use: `&(*xs)`
+
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:26:17
+   |
+LL |     ys.extend(xs.iter());
+   |                 ^^^^^^^ help: remove this
+
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:31:18
+   |
+LL |     for_each_mut(xs.iter_mut());
+   |                  ^^^^^^^^^^^^^ help: use: `&mut xs`
+
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:37:15
+   |
+LL |     ys.extend(xs.iter());
+   |               ^^^^^^^^^ help: use: `&*xs`
+
+warning: the receiver implements the required traits
+  --> $DIR/false_positive.rs:38:18
+   |
+LL |     for_each_mut(xs.iter_mut());
+   |                  ^^^^^^^^^^^^^ help: use: `&mut *xs`
+
+warning: 7 warnings emitted
+
