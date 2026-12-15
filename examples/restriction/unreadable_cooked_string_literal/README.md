@@ -7,6 +7,8 @@ Specifically, the lint checks for a cooked string literal that:
 
 - contains '\n' or '\"' not at the beginning or end of the literal
 - contains no escaped characters besides '\n', '\"', or '\\'
+- has no space or tab directly before a '\n' (the raw form would end a source line in
+  whitespace, where it cannot be seen and a whitespace trim changes the string)
 
 ### Why is this bad?
 

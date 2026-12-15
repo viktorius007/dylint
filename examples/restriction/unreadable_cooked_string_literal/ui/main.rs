@@ -3,7 +3,7 @@
 fn main() {
     println!("fn main() {{\n    println!(\"Hello, world!\");\n}}");
 
-    let _ = "newline \n, quote \", and backslash \\";
+    let _ = "newline\n, quote \", and backslash \\";
 
     let _ = "zero quote \" hashes";
     let _ = "one quote #\" hash to the left";
@@ -20,6 +20,8 @@ fn main() {
     let _ = "quote at end \"";
 
     let _ = "escaped char (\x41) that is not \n, \", or \\";
+
+    let _ = "a space ends the first line \nof the raw form";
 
     let settings = "env.no-default-remove = true";
     let _ = format!("roots = ['inner']\n{settings}");

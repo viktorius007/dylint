@@ -15,12 +15,12 @@ LL ~ }}"#);
 warning: cooked string literal that would be more readable raw
   --> $DIR/main.rs:6:13
    |
-LL |     let _ = "newline /n, quote /", and backslash /";
-   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+LL |     let _ = "newline/n, quote /", and backslash /";
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
 help: use
    |
-LL ~     let _ = r#"newline 
+LL ~     let _ = r#"newline
 LL ~ , quote ", and backslash /"#;
    |
 
@@ -55,7 +55,7 @@ LL |     let _ = "two quote /"## hashes to the right";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `r###"two quote "## hashes to the right"###`
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:25:21
+  --> $DIR/main.rs:27:21
    |
 LL |     let _ = format!("roots = ['inner']/n{settings}");
    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -67,7 +67,7 @@ LL ~ {settings}");
    |
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:26:32
+  --> $DIR/main.rs:28:32
    |
 LL |     let _ = matches!(settings, "first/nsecond");
    |                                ^^^^^^^^^^^^^^^

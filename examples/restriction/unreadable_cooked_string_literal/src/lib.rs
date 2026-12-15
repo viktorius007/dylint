@@ -21,6 +21,8 @@ dylint_linting::declare_early_lint! {
     ///
     /// - contains '\n' or '\"' not at the beginning or end of the literal
     /// - contains no escaped characters besides '\n', '\"', or '\\'
+    /// - has no space or tab directly before a '\n' (the raw form would end a source line in
+    ///   whitespace, where it cannot be seen and a whitespace trim changes the string)
     ///
     /// ### Why is this bad?
     ///
@@ -81,8 +83,9 @@ fn check_literal(cx: &EarlyContext<'_>, span: Span) {
             .iter()
             .any(|&(i, x)| b"n\"".contains(&x) && i != 0 && i != s.len() - 2)
         && chars.iter().all(|&(_, x)| b"n\"\\".contains(&x))
+        && let s_unescaped = unescape(s, chars)
+        && !ends_a_line_in_whitespace(&s_unescaped)
     {
-        let s_unescaped = unescape(s, chars);
         let n_hashes = required_hashes(&s_unescaped);
         span_lint_and_sugg(
             cx,
@@ -125,6 +128,16 @@ fn unescape(s: &str, iter: impl IntoIterator<Item = (usize, u8)>) -> String {
     buf
 }
 
+/// Whether a line other than the last ends in a space or a tab. The last line is followed by the
+/// closing quote, so whitespace there stays visible.
+fn ends_a_line_in_whitespace(s_unescaped: &str) -> bool {
+    s_unescaped
+        .split('\n')
+        .rev()
+        .skip(1)
+        .any(|line| line.ends_with([' ', '\t']))
+}
+
 static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r##""#*"##).unwrap());
 
 fn required_hashes(s_unescaped: &str) -> usize {
@@ -159,6 +172,25 @@ fn unescape_backslashes() {
     ];
     for &(source, expected) in CASES {
         assert_eq!(expected, unescape(source, escaped_chars(source)));
+    }
+}
+
+#[test]
+fn whitespace_before_a_line_break() {
+    const CASES: &[(&str, bool)] = &[
+        ("a \nb", true),
+        ("a\t\nb", true),
+        ("a\n \nb", true),
+        ("a\nb ", false),
+        ("a\n b", false),
+        ("a b", false),
+    ];
+    for &(unescaped, expected) in CASES {
+        assert_eq!(
+            expected,
+            ends_a_line_in_whitespace(unescaped),
+            "{unescaped:?}"
+        );
     }
 }
 

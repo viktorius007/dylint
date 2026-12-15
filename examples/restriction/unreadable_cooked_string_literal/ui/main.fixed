@@ -5,7 +5,7 @@ fn main() {
     println!("Hello, world!");
 }}"#);
 
-    let _ = r#"newline 
+    let _ = r#"newline
 , quote ", and backslash \"#;
 
     let _ = r#"zero quote " hashes"#;
@@ -23,6 +23,8 @@ fn main() {
     let _ = "quote at end \"";
 
     let _ = "escaped char (\x41) that is not \n, \", or \\";
+
+    let _ = "a space ends the first line \nof the raw form";
 
     let settings = "env.no-default-remove = true";
     let _ = format!(r"roots = ['inner']
