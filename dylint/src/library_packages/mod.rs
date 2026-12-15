@@ -8,7 +8,6 @@ use dylint_internal::{
     rustup::{SanitizeEnvironment, active_toolchain},
 };
 use glob::glob;
-use once_cell::sync::OnceCell;
 use serde::{Deserialize, de::IntoDeserializer};
 use std::path::{Path, PathBuf, absolute};
 
@@ -67,12 +66,10 @@ struct Library {
     details: TomlDetailedDependency,
 }
 
-pub fn from_opts(opts: &opts::Dylint) -> Result<Vec<Package>> {
+pub fn from_opts(opts: &opts::Dylint, metadata: Option<&Metadata>) -> Result<Vec<Package>> {
     let lib_sel = opts.library_selection();
 
-    let maybe_metadata = cargo_metadata(opts)?;
-
-    let metadata = maybe_metadata.ok_or_else(|| anyhow!("Could not read cargo metadata"))?;
+    let metadata = metadata.ok_or_else(|| anyhow!("Could not read cargo metadata"))?;
 
     let path = if let Some(path) = &lib_sel.path {
         // smoelius: Make `path` absolute so that it is not later considered relative to the
@@ -117,33 +114,26 @@ pub fn from_opts(opts: &opts::Dylint) -> Result<Vec<Package>> {
     library_packages(opts, metadata, &[library])
 }
 
-pub fn from_workspace_metadata(opts: &opts::Dylint) -> Result<Vec<Package>> {
-    if let Some(metadata) = cargo_metadata(opts)?
-        && let Some(object) = dylint_metadata(opts)?
-    {
+pub fn from_workspace_metadata(opts: &opts::Dylint, metadata: &Metadata) -> Result<Vec<Package>> {
+    if let Some(object) = dylint_metadata(metadata)? {
         library_packages_from_dylint_metadata(opts, metadata, object)
     } else {
         Ok(vec![])
     }
 }
 
-pub fn from_dylint_toml(opts: &opts::Dylint) -> Result<Vec<Package>> {
-    if let Some(metadata) = cargo_metadata(opts)? {
-        let _ = config::try_init_with_metadata(metadata)?;
-        if let Some(table) = config::get() {
-            library_packages_from_dylint_toml(opts, metadata, table)
-        } else {
-            Ok(vec![])
-        }
+pub fn from_dylint_toml(opts: &opts::Dylint, metadata: &Metadata) -> Result<Vec<Package>> {
+    let _ = config::try_init_with_metadata(metadata)?;
+    if let Some(table) = config::get() {
+        library_packages_from_dylint_toml(opts, metadata, table)
     } else {
         Ok(vec![])
     }
 }
 
 #[allow(clippy::module_name_repetitions)]
-pub fn dylint_metadata(opts: &opts::Dylint) -> Result<Option<&'static Object>> {
-    if let Some(metadata) = cargo_metadata(opts)?
-        && let serde_json::Value::Object(object) = &metadata.workspace_metadata
+pub fn dylint_metadata(metadata: &Metadata) -> Result<Option<&Object>> {
+    if let serde_json::Value::Object(object) = &metadata.workspace_metadata
         && let Some(value) = object.get("dylint")
     {
         if let serde_json::Value::Object(subobject) = value {
@@ -156,41 +146,32 @@ pub fn dylint_metadata(opts: &opts::Dylint) -> Result<Option<&'static Object>> {
     }
 }
 
-fn cargo_metadata(opts: &opts::Dylint) -> Result<Option<&'static Metadata>> {
-    static CARGO_METADATA: OnceCell<Option<Metadata>> = OnceCell::new();
+pub fn cargo_metadata(opts: &opts::Dylint) -> Result<Option<Metadata>> {
+    let lib_sel = opts.library_selection();
+    if lib_sel.no_metadata {
+        return Ok(None);
+    }
 
-    CARGO_METADATA
-        .get_or_try_init(|| {
-            let lib_sel = opts.library_selection();
+    let lockfile_args = opts.lockfile_args();
+    let require_metadata = lib_sel.manifest_path.is_some() || !lockfile_args.is_empty();
+    let mut command = MetadataCommand::new();
+    if let Some(path) = &lib_sel.manifest_path {
+        command.manifest_path(path);
+    }
 
-            if lib_sel.no_metadata {
-                return Ok(None);
+    match command.other_options(lockfile_args).exec() {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if require_metadata => Err(err.into()),
+        Err(err) => {
+            if let Error::CargoMetadata { stderr } = err
+                && let Some(line) = stderr.lines().next()
+                && !line.starts_with("error: could not find `Cargo.toml`")
+            {
+                warn(opts, line.strip_prefix("error: ").unwrap_or(line));
             }
-
-            let mut command = MetadataCommand::new();
-
-            if let Some(path) = &lib_sel.manifest_path {
-                command.manifest_path(path);
-            }
-
-            match command.exec() {
-                Ok(metadata) => Ok(Some(metadata)),
-                Err(err) => {
-                    if lib_sel.manifest_path.is_none() {
-                        if let Error::CargoMetadata { stderr } = err
-                            && let Some(line) = stderr.lines().next()
-                            && !line.starts_with("error: could not find `Cargo.toml`")
-                        {
-                            warn(opts, line.strip_prefix("error: ").unwrap_or(line));
-                        }
-                        Ok(None)
-                    } else {
-                        Err(err.into())
-                    }
-                }
-            }
-        })
-        .map(Option::as_ref)
+            Ok(None)
+        }
+    }
 }
 
 fn to_map_entry(key: &str, value: Option<&String>) -> Option<(String, toml::Value)> {
@@ -201,7 +182,7 @@ fn to_map_entry(key: &str, value: Option<&String>) -> Option<(String, toml::Valu
 
 fn library_packages_from_dylint_metadata(
     opts: &opts::Dylint,
-    metadata: &'static Metadata,
+    metadata: &Metadata,
     object: &Object,
 ) -> Result<Vec<Package>> {
     let libraries = object
@@ -220,7 +201,7 @@ fn library_packages_from_dylint_metadata(
 
 fn library_packages_from_dylint_toml(
     opts: &opts::Dylint,
-    metadata: &'static Metadata,
+    metadata: &Metadata,
     table: &toml::Table,
 ) -> Result<Vec<Package>> {
     let Some(config_metadata) = table
@@ -253,7 +234,7 @@ fn library_packages_from_dylint_toml(
 
 fn library_packages(
     opts: &opts::Dylint,
-    metadata: &'static Metadata,
+    metadata: &Metadata,
     libraries: &[Library],
 ) -> Result<Vec<Package>> {
     let gctx = GlobalContext::default()?;
@@ -269,7 +250,7 @@ fn library_packages(
 
 fn library_package(
     opts: &opts::Dylint,
-    metadata: &'static Metadata,
+    metadata: &Metadata,
     gctx: &GlobalContext,
     library: &Library,
 ) -> Result<Vec<Package>> {

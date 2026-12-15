@@ -7,7 +7,7 @@ use dylint_internal::{
 };
 use predicates::prelude::*;
 use std::{
-    fs::{OpenOptions, read_to_string, write},
+    fs::{OpenOptions, create_dir_all, read, read_to_string, write},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -15,6 +15,55 @@ use tempfile::{tempdir, tempdir_in};
 
 // smoelius: "Separate lints into categories" commit
 const REV: &str = "402fc24351c60a3c474e786fd76aa66aa8638d55";
+
+#[test]
+fn metadata_respects_lockfile_flags() {
+    let root = tempdir().unwrap();
+    let manifest = root.path().join("Cargo.toml");
+    let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    for (path, contents) in [
+        (root.path().to_owned(), package),
+        (
+            root.path().join("dep"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+    ] {
+        create_dir_all(path.join("src")).unwrap();
+        write(path.join("src/lib.rs"), "").unwrap();
+        write(path.join("Cargo.toml"), contents).unwrap();
+    }
+    std::process::Command::new(env!("CARGO"))
+        .current_dir(root.path())
+        .args(["generate-lockfile", "--offline"])
+        .success()
+        .unwrap();
+    let lock = root.path().join("Cargo.lock");
+    let original = read(&lock).unwrap();
+    write(
+        &manifest,
+        format!("{package}[dependencies]\ndep = {{ path = \"dep\" }}\n"),
+    )
+    .unwrap();
+
+    for flag in ["--locked", "--frozen"] {
+        cargo_bin_cmd!("cargo-dylint")
+            .current_dir(root.path())
+            .args(["dylint", "--all", "--", flag])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "because {flag} was passed"
+            )));
+        assert_eq!(original, read(&lock).unwrap());
+    }
+
+    cargo_bin_cmd!("cargo-dylint")
+        .current_dir(root.path())
+        .args(["dylint", "--all"])
+        .assert()
+        .success();
+    assert_ne!(original, read(&lock).unwrap());
+}
 
 #[test]
 fn array_pattern() {

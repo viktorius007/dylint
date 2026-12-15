@@ -22,6 +22,8 @@ pub(crate) type LazyToolchainMap = BTreeMap<String, BTreeSet<MaybeLibrary>>;
 struct Inner<'opts> {
     opts: &'opts crate::opts::Dylint,
     name_toolchain_map: OnceCell<NameToolchainMap>,
+    #[cfg(__library_packages)]
+    cargo_metadata: OnceCell<Option<cargo_metadata::Metadata>>,
 }
 
 pub struct Lazy<'opts> {
@@ -35,8 +37,18 @@ impl<'opts> Lazy<'opts> {
             inner: Inner {
                 opts,
                 name_toolchain_map: OnceCell::new(),
+                #[cfg(__library_packages)]
+                cargo_metadata: OnceCell::new(),
             },
         }
+    }
+
+    #[cfg(__library_packages)]
+    pub(crate) fn cargo_metadata(&self) -> Result<Option<&cargo_metadata::Metadata>> {
+        self.inner
+            .cargo_metadata
+            .get_or_try_init(|| crate::library_packages::cargo_metadata(self.inner.opts))
+            .map(Option::as_ref)
     }
 
     pub fn get_or_try_init(&self) -> Result<&NameToolchainMap> {
@@ -47,13 +59,17 @@ impl<'opts> Lazy<'opts> {
 
                 #[cfg(__library_packages)]
                 {
+                    let metadata = self.cargo_metadata()?;
                     let library_packages = if self.inner.opts.git_or_path() {
-                        crate::library_packages::from_opts(self.inner.opts)?
-                    } else {
+                        crate::library_packages::from_opts(self.inner.opts, metadata)?
+                    } else if let Some(metadata) = metadata {
                         let mut library_packages =
-                            crate::library_packages::from_workspace_metadata(self.inner.opts)?;
+                            crate::library_packages::from_workspace_metadata(
+                                self.inner.opts,
+                                metadata,
+                            )?;
                         let library_packages_other =
-                            crate::library_packages::from_dylint_toml(self.inner.opts)?;
+                            crate::library_packages::from_dylint_toml(self.inner.opts, metadata)?;
                         ensure!(
                             library_packages.is_empty() || library_packages_other.is_empty(),
                             "`workspace.metadata.dylint.libraries` cannot appear in both \
@@ -61,6 +77,8 @@ impl<'opts> Lazy<'opts> {
                         );
                         library_packages.extend(library_packages_other);
                         library_packages
+                    } else {
+                        Vec::new()
                     };
 
                     for package in library_packages {

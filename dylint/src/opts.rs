@@ -168,6 +168,20 @@ impl Dylint {
     pub fn library_selection(&self) -> &LibrarySelection {
         self.operation.library_selection()
     }
+
+    pub(crate) fn lockfile_args(&self) -> Vec<String> {
+        let Operation::Check(check) = &self.operation else {
+            return Vec::new();
+        };
+        check
+            .args
+            .iter()
+            .map(String::as_str)
+            .take_while(|arg| *arg != "--")
+            .filter(|arg| matches!(*arg, "--locked" | "--frozen"))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 impl LibrarySelection {

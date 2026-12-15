@@ -187,7 +187,13 @@ fn run_with_name_toolchain_map(
     }
 
     match &opts.operation {
-        opts::Operation::Check(check_opts) => check_or_fix(opts, check_opts, &resolved),
+        opts::Operation::Check(check_opts) => check_or_fix(
+            opts,
+            check_opts,
+            &resolved,
+            #[cfg(__library_packages)]
+            name_toolchain_map,
+        ),
         opts::Operation::List(_) => list_lints(opts, &resolved),
         #[allow(unreachable_patterns)]
         _ => unreachable!(),
@@ -378,6 +384,7 @@ fn check_or_fix(
     opts: &opts::Dylint,
     check_opts: &opts::Check,
     resolved: &ToolchainMap,
+    #[cfg(__library_packages)] name_toolchain_map: &NameToolchainMap,
 ) -> Result<()> {
     let clippy_disable_docs_links = clippy_disable_docs_links()?;
     let dylint_toml_digest = dylint_toml_digest(opts)?;
@@ -392,7 +399,11 @@ fn check_or_fix(
         #[cfg(not(__library_packages))]
         let dylint_metadata = None;
         #[cfg(__library_packages)]
-        let dylint_metadata = dylint_metadata(opts)?;
+        let dylint_metadata = name_toolchain_map
+            .cargo_metadata()?
+            .map(dylint_metadata)
+            .transpose()?
+            .flatten();
         let dylint_metadata_str = dylint_metadata
             .map_or(serde_json::Value::Null, |object: &Object| {
                 serde_json::Value::from(object.clone())
@@ -583,7 +594,11 @@ fn metadata_from_library_selection(opts: &opts::Dylint) -> Result<Metadata> {
     if let Some(path) = &opts.library_selection().manifest_path {
         command.manifest_path(path);
     }
-    command.no_deps().exec().map_err(Into::into)
+    command
+        .no_deps()
+        .other_options(opts.lockfile_args())
+        .exec()
+        .map_err(Into::into)
 }
 
 #[allow(clippy::unwrap_used)]
@@ -670,7 +685,8 @@ mod tests {
             lib_sel.pattern = Some(String::from("abs_home_path"));
             lib_sel.patterns = patterns.clone();
 
-            let packages = from_opts(&opts).unwrap();
+            let metadata = crate::library_packages::cargo_metadata(&opts).unwrap();
+            let packages = from_opts(&opts, metadata.as_ref()).unwrap();
             let mut actual = packages
                 .iter()
                 .map(|package| package.lib_name.as_str())
