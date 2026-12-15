@@ -13,6 +13,7 @@ extern crate rustc_span;
 
 mod collect;
 mod docs;
+mod expectations;
 mod facts;
 mod report;
 mod solve;
@@ -22,7 +23,7 @@ use rustc_session::Session;
 use rustc_span::{SourceFileHash, SourceFileHashAlgorithm, Symbol};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 dylint_linting::dylint_library!();
@@ -143,10 +144,16 @@ pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
     if phase == Phase::Report {
         report::register_depinfo(sess, &context);
     }
+    let expectations = Arc::new(Mutex::new(expectations::Expectations::default()));
+    let early_expectations = Arc::clone(&expectations);
+    lint_store.register_early_lint_pass(Box::new(move || {
+        Box::new(expectations::Pass(Arc::clone(&early_expectations)))
+    }));
     lint_store.register_late_lint_pass(Box::new(move |_| {
         Box::new(Pass {
             context: context.clone(),
             collector: collect::Collector::default(),
+            expectations: Arc::clone(&expectations),
         })
     }));
 }
@@ -164,6 +171,7 @@ struct Context {
 struct Pass {
     context: Context,
     collector: collect::Collector,
+    expectations: Arc<Mutex<expectations::Expectations>>,
 }
 
 dylint_linting::impl_lint_pass!(Pass => [OVERSCOPED_VISIBILITY]);
@@ -208,7 +216,9 @@ impl<'tcx> LateLintPass<'tcx> for Pass {
             return;
         };
         match self.context.phase {
-            Phase::Collect => self.collector.finish(cx, dir),
+            Phase::Collect => self
+                .collector
+                .finish(cx, dir, &self.expectations.lock().unwrap()),
             Phase::Report => report::report(cx, dir, &self.context),
         }
     }

@@ -1,12 +1,15 @@
 //! The collect pass: what this session declares, what it uses, and what constrains each
 //! declaration's visibility.
 
-use crate::facts::{
-    self, CrateFacts, Decl, DocLink, Edge, EdgeKind, Graph, Kind, Manifest, ModPath, Names, Node,
-    UseFact,
+use crate::{
+    expectations::Expectations,
+    facts::{
+        self, CrateFacts, Decl, DocLink, Edge, EdgeKind, Graph, Kind, Manifest, ModPath, Names,
+        Node, UseFact,
+    },
 };
 use rustc_ast::attr::AttributeExt;
-use rustc_attr_ir::{find_attr, lint::LintCheckKind};
+use rustc_attr_ir::find_attr;
 use rustc_hir::{
     AnonConst, Arm, BodyId, ConstBlock, Expr, ExprKind, FieldDef, HirId, ItemKind, Node as HirNode,
     OwnerNode, Pat, PatExpr, PatExprKind, PatKind, Path, QPath, StructTailExpr, UseKind, UseTree,
@@ -173,7 +176,7 @@ fn files(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     files
 }
 
-fn decls(cx: &LateContext<'_>) -> Vec<Decl> {
+fn decls(cx: &LateContext<'_>, expectations: &Expectations) -> Vec<Decl> {
     let tcx = cx.tcx;
     let crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
     let mut out = Vec::new();
@@ -250,7 +253,7 @@ fn decls(cx: &LateContext<'_>) -> Vec<Decl> {
             parent,
             parent_name,
             exported: level(cx, local) >= 3,
-            pinned: pin_reason(cx, local),
+            pinned: pin_reason(cx, local, expectations),
         });
     }
     out
@@ -269,7 +272,7 @@ fn interface_edges(cx: &LateContext<'_>, collector: &mut Collector, edges: &mut 
             | DefKind::Macro(_)
             | DefKind::GlobalAsm
             | DefKind::ForeignMod => None,
-            DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy => {
+            DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => {
                 match tcx.def_kind(tcx.local_parent(local)) {
                     DefKind::Trait => key(tcx, tcx.local_parent(local).to_def_id()),
                     DefKind::Impl { of_trait: false } => key(tcx, local.to_def_id()),
@@ -747,14 +750,19 @@ impl Collector {
         }
     }
 
-    pub fn finish(&mut self, cx: &LateContext<'_>, dir: &std::path::Path) {
+    pub fn finish(
+        &mut self,
+        cx: &LateContext<'_>,
+        dir: &std::path::Path,
+        expectations: &Expectations,
+    ) {
         let tcx = cx.tcx;
         let Some(root) = crate_root(tcx, LOCAL_CRATE) else {
             return;
         };
         let test = tcx.sess.opts.test;
         let session = facts::session_id(&root, test, tcx.stable_crate_id(LOCAL_CRATE).as_u64());
-        let decls = decls(cx);
+        let decls = decls(cx, expectations);
         let mut edges: BTreeSet<Edge> = BTreeSet::new();
         reexport_edges(tcx, self, &mut edges);
         interface_edges(cx, self, &mut edges);
@@ -877,7 +885,7 @@ pub fn needed(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<DefId> {
                 _ => vec![def_id],
             }
         }
-        DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy => {
+        DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => {
             let parent = tcx.parent(def_id);
             match tcx.def_kind(parent) {
                 DefKind::Trait | DefKind::TraitAlias => vec![parent],
@@ -926,10 +934,7 @@ fn reach_edges(tcx: TyCtxt<'_>, collector: &mut Collector, edges: &mut BTreeSet<
                 }
                 predicate_components(tcx, def_id, &mut components);
             }
-            DefKind::Const { .. }
-            | DefKind::Static { .. }
-            | DefKind::TyAlias
-            | DefKind::AssocConst { .. } => {
+            DefKind::Const | DefKind::Static { .. } | DefKind::TyAlias | DefKind::AssocConst => {
                 ty_components(
                     tcx.type_of(def_id).instantiate_identity().skip_norm_wip(),
                     &mut components,
@@ -959,7 +964,7 @@ fn reach_edges(tcx: TyCtxt<'_>, collector: &mut Collector, edges: &mut BTreeSet<
         }
         // An item of a trait counts for the trait.
         let upper = match tcx.def_kind(local) {
-            DefKind::AssocFn | DefKind::AssocConst { .. }
+            DefKind::AssocFn | DefKind::AssocConst
                 if tcx.def_kind(tcx.local_parent(local)) == DefKind::Trait =>
             {
                 tcx.local_parent(local).to_def_id()
@@ -1032,7 +1037,11 @@ fn nested_use_ids(tree: UseTree<'_>) -> Vec<LocalDefId> {
 }
 
 /// Why `local` must keep its written visibility, if it must.
-fn pin_reason(cx: &LateContext<'_>, local: LocalDefId) -> Option<String> {
+fn pin_reason(
+    cx: &LateContext<'_>,
+    local: LocalDefId,
+    expectations: &Expectations,
+) -> Option<String> {
     let tcx = cx.tcx;
     let def_id = local.to_def_id();
     if find_attr!(
@@ -1057,13 +1066,8 @@ fn pin_reason(cx: &LateContext<'_>, local: LocalDefId) -> Option<String> {
     let kind = decl_kind(tcx, local);
     let mut current = Some(local);
     while let Some(id) = current {
-        let hir_id = tcx.local_def_id_to_hir_id(id);
-        let lint_checks = find_attr!(tcx.hir_attrs(hir_id), LintCheck(checks) => checks);
-        for check in lint_checks.into_iter().flatten() {
-            if !matches!(check.kind, LintCheckKind::Expect) {
-                continue;
-            }
-            let Ok(text) = tcx.sess.source_map().span_to_snippet(check.attr_span) else {
+        for &span in expectations.at(tcx.source_span(id)) {
+            let Ok(text) = tcx.sess.source_map().span_to_snippet(span) else {
                 return Some("it is in scope of an `#[expect]` the lint cannot read".to_owned());
             };
             for lint in lint_paths(&text) {
@@ -1158,9 +1162,9 @@ fn decl_kind(tcx: TyCtxt<'_>, local: LocalDefId) -> Option<Kind> {
         DefKind::TyAlias => Kind::TyAlias,
         DefKind::ForeignTy => Kind::ForeignTy,
         DefKind::Fn => Kind::Fn,
-        DefKind::Const { .. } => Kind::Const,
+        DefKind::Const => Kind::Const,
         DefKind::Static { .. } => Kind::Static,
-        DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy => {
+        DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => {
             if !matches!(
                 tcx.def_kind(tcx.local_parent(local)),
                 DefKind::Impl { of_trait: false }
@@ -1558,7 +1562,7 @@ impl GraphBuilder<'_, '_, '_> {
                 || attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER)
                 || attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER)
         };
-        let const_underscore = matches!(kind, DefKind::Const { .. })
+        let const_underscore = matches!(kind, DefKind::Const)
             && tcx.opt_item_name(local.to_def_id()) == Some(kw::Underscore);
         let quiet = allowed
             || tcx
@@ -1571,7 +1575,7 @@ impl GraphBuilder<'_, '_, '_> {
         let key = self.collector.key(tcx, local.to_def_id());
         let in_trait_impl = matches!(
             kind,
-            DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy
+            DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy
         ) && matches!(
             tcx.def_kind(tcx.local_parent(local)),
             DefKind::Impl { of_trait: true }
@@ -1579,12 +1583,12 @@ impl GraphBuilder<'_, '_, '_> {
         let warned = !in_trait_impl
             && matches!(
                 kind,
-                DefKind::AssocConst { .. }
+                DefKind::AssocConst
                     | DefKind::AssocTy
                     | DefKind::AssocFn
                     | DefKind::Fn
                     | DefKind::Static { .. }
-                    | DefKind::Const { .. }
+                    | DefKind::Const
                     | DefKind::TyAlias
                     | DefKind::Enum
                     | DefKind::Union
@@ -1648,7 +1652,7 @@ fn doc_owner(tcx: TyCtxt<'_>, local: LocalDefId, decl_keys: &BTreeSet<String>) -
             DefKind::Variant => tcx.parent(tcx.parent(def_id)),
             _ => def_id,
         },
-        DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy => {
+        DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => {
             let parent = tcx.local_parent(local);
             match tcx.def_kind(parent) {
                 DefKind::Trait => parent.to_def_id(),

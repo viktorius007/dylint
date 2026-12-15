@@ -255,8 +255,7 @@ pub fn report(cx: &LateContext<'_>, dir: &Path, context: &Context) {
     };
     let mine: BTreeSet<&str> = own
         .get(&session)
-        .map(|facts| facts.decls.iter().map(|decl| decl.key.as_str()).collect())
-        .unwrap_or_default();
+        .map_or_default(|facts| facts.decls.iter().map(|decl| decl.key.as_str()).collect());
     let reported: BTreeSet<&str> = mine
         .iter()
         .copied()

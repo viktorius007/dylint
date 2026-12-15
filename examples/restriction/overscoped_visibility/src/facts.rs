@@ -308,8 +308,7 @@ pub fn workspace(root: &Path) -> Option<Workspace> {
         let features: Vec<String> = package
             .get("features")
             .and_then(serde_json::Value::as_object)
-            .map(|features| features.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|features| features.keys().cloned().collect());
         let targets = array_field(package, "targets")?;
         for target in targets {
             let src_path = str_field(target, "src_path")?;
