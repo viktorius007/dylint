@@ -6,21 +6,24 @@ use crate::facts::{
     UseFact,
 };
 use rustc_ast::attr::AttributeExt;
+use rustc_attr_ir::find_attr;
 use rustc_hir::{
     AnonConst, Arm, BodyId, ConstBlock, Expr, ExprKind, FieldDef, HirId, ItemKind, Node as HirNode,
-    OwnerNode, Pat, PatExpr, PatExprKind, PatKind, Path, QPath, StructTailExpr, UseKind, UsePath,
+    OwnerNode, Pat, PatExpr, PatExprKind, PatKind, Path, QPath, StructTailExpr, UseKind, UseTree,
     def::{CtorOf, DefKind, Res},
     def_id::{CRATE_DEF_ID, CRATE_DEF_INDEX, CrateNum, DefId, LOCAL_CRATE, LocalDefId, LocalModId},
-    find_attr,
     intravisit::{self, Visitor},
 };
 use rustc_lint::LateContext;
 use rustc_middle::{
-    metadata::Reexport,
-    middle::{codegen_fn_attrs::CodegenFnAttrFlags, privacy::Level},
+    middle::{
+        codegen_fn_attrs::CodegenFnAttrFlags,
+        privacy::Level,
+        resolve::{MainDefinition, Reexport},
+    },
     ty::{
-        self, Adt, AssocKind, Dynamic, FnDef, Foreign, GenericParamDefKind, MainDefinition, Ty,
-        TyCtxt, TypeckResults, Visibility,
+        self, Adt, AssocKind, Dynamic, FnDef, Foreign, GenericParamDefKind, Ty, TyCtxt,
+        TypeckResults, Visibility,
     },
 };
 use rustc_span::{ExpnKind, FileName, MacroKind, Span, Symbol, kw, sym};
@@ -173,26 +176,29 @@ fn files(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
 fn decls(cx: &LateContext<'_>) -> Vec<Decl> {
     let tcx = cx.tcx;
     let crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
-    let candidates = definitions(tcx);
-    // The `{..}` of a `use` lowers to a `ListStem` item spanning the statement; each leaf is an
-    // item of its own.
-    let stems: Vec<Span> = candidates
-        .iter()
-        .filter_map(|&local| match tcx.hir_node_by_def_id(local) {
-            HirNode::Item(item) if matches!(item.kind, ItemKind::Use(_, UseKind::ListStem)) => {
-                Some(item.span)
-            }
-            _ => None,
-        })
-        .collect();
     let mut out = Vec::new();
-    for local in candidates {
+    for local in definitions(tcx) {
         if local == CRATE_DEF_ID {
             continue;
         }
-        if let HirNode::Item(item) = tcx.hir_node_by_def_id(local)
-            && matches!(item.kind, ItemKind::Use(_, UseKind::ListStem))
-        {
+        let (use_tree, stmt) = match tcx.hir_node_by_def_id(local) {
+            HirNode::Item(item) => match item.kind {
+                ItemKind::Use(tree) => (Some(tree), None),
+                _ => (None, None),
+            },
+            HirNode::NestedUseTree(tree) => {
+                let owner = tcx.local_def_id_to_hir_id(local).owner;
+                (
+                    Some(*tree),
+                    span_key(
+                        tcx,
+                        tcx.hir_item(rustc_hir::ItemId { owner_id: owner }).span,
+                    ),
+                )
+            }
+            _ => (None, None),
+        };
+        if use_tree.is_some_and(|tree| matches!(tree.kind, UseKind::Nested { .. })) {
             continue;
         }
         let Some(kind) = decl_kind(tcx, local) else {
@@ -213,28 +219,13 @@ fn decls(cx: &LateContext<'_>) -> Vec<Decl> {
         let Some(decl_key) = key(tcx, local.to_def_id()) else {
             continue;
         };
-        let name = match tcx.hir_node_by_def_id(local) {
-            HirNode::Item(item) if kind == Kind::Use => match item.kind {
-                ItemKind::Use(path, _) => path
-                    .segments
-                    .last()
-                    .map_or_else(|| "*".to_owned(), |segment| segment.ident.to_string()),
-                _ => "_".to_owned(),
-            },
-            _ => tcx
+        let name = match use_tree.map(|tree| tree.kind) {
+            Some(UseKind::Single(ident)) => ident.to_string(),
+            Some(_) => "*".to_owned(),
+            None => tcx
                 .opt_item_name(local.to_def_id())
                 .map_or_else(|| "_".to_owned(), |name| name.as_str().to_owned()),
         };
-        let stmt = (kind == Kind::Use)
-            .then(|| {
-                let span = tcx.def_span(local.to_def_id());
-                stems
-                    .iter()
-                    .filter(|stem| stem.contains(span))
-                    .max_by_key(|stem| stem.hi() - stem.lo())
-                    .and_then(|&stem| span_key(tcx, stem))
-            })
-            .flatten();
         let parent_def = match kind {
             Kind::Field => Some(tcx.local_parent(local).to_def_id()),
             Kind::AssocFn | Kind::AssocConst | Kind::AssocTy => {
@@ -436,6 +427,21 @@ fn graph(cx: &LateContext<'_>, collector: &mut Collector) -> Graph {
                         }
                     }
                     marker.visit_item(item);
+                }
+                ItemKind::Use(tree) if matches!(tree.kind, UseKind::Nested { .. }) => {
+                    // Each leaf has its own re-export edge and needs a matching graph node.
+                    for import in nested_use_ids(tree) {
+                        let import_node = builder.node(import);
+                        let HirNode::NestedUseTree(leaf) = tcx.hir_node_by_def_id(import) else {
+                            continue;
+                        };
+                        for res in leaf.prefix.res.present_items() {
+                            marker.handle_res(res);
+                        }
+                        for target in marker.out.drain(..) {
+                            builder.edge(import_node, target);
+                        }
+                    }
                 }
                 ItemKind::ForeignMod { .. } => {}
                 ItemKind::Trait { .. } => {
@@ -810,7 +816,6 @@ impl Collector {
 /// Every import of the crate that some module's names go through: `use` ≥ binding for a single
 /// import (E0364, E0365), a path by which the binding is exported for a glob.
 fn reexport_edges(tcx: TyCtxt<'_>, collector: &mut Collector, edges: &mut BTreeSet<Edge>) {
-    use rustc_middle::metadata::Reexport;
     for owner in tcx.hir_crate_items(()).owners() {
         if tcx.def_kind(owner.def_id) != DefKind::Mod {
             continue;
@@ -994,10 +999,36 @@ pub fn definitions(tcx: TyCtxt<'_>) -> Vec<LocalDefId> {
             ids
         })
         .collect();
+    let nested_uses: Vec<_> = out
+        .iter()
+        .filter_map(|&local| match tcx.hir_node_by_def_id(local) {
+            HirNode::Item(item) => match item.kind {
+                ItemKind::Use(tree) => Some(tree),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flat_map(nested_use_ids)
+        .collect();
     out.extend(fields);
+    out.extend(nested_uses);
     out.sort_by_key(|local| local.local_def_index);
     out.dedup();
     out
+}
+
+fn nested_use_ids(tree: UseTree<'_>) -> Vec<LocalDefId> {
+    let mut ids = Vec::new();
+    if let UseKind::Nested { items } = tree.kind {
+        for &(child, _, id) in items {
+            if matches!(child.kind, UseKind::Nested { .. }) {
+                ids.extend(nested_use_ids(child));
+            } else {
+                ids.push(id);
+            }
+        }
+    }
+    ids
 }
 
 /// Why `local` must keep its written visibility, if it must.
@@ -1204,7 +1235,7 @@ impl<'tcx> Visitor<'tcx> for Interface<'_, 'tcx> {
         self.upper = saved;
     }
 
-    fn visit_use(&mut self, _: &'tcx UsePath<'tcx>, _: HirId) {}
+    fn visit_use(&mut self, _: &'tcx UseTree<'tcx>, _: HirId, _: LocalDefId) {}
 }
 
 /// The lint paths an attribute's text names, e.g. `expect(clippy::x, reason = "..")`.
@@ -1500,9 +1531,9 @@ impl GraphBuilder<'_, '_, '_> {
         let kind = tcx.def_kind(local);
         let hir_id = tcx.local_def_id_to_hir_id(local);
         let allowed = matches!(
-            tcx.lint_level_spec_at_node(rustc_session::lint::builtin::DEAD_CODE, hir_id)
+            tcx.lint_level_spec_at_node(rustc_lint::builtin::DEAD_CODE, hir_id)
                 .level(),
-            rustc_session::lint::Level::Allow | rustc_session::lint::Level::Expect
+            rustc_lint::Allow | rustc_lint::Expect
         );
         let used_like = kind.has_codegen_attrs() && {
             let attrs = tcx.codegen_fn_attrs(local);

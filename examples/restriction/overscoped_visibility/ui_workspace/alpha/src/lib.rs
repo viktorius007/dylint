@@ -38,6 +38,14 @@ pub mod inner {
 
 pub use inner::reexported;
 
+mod grouped {
+    pub fn first_reexport() {}
+    pub fn second_reexport() {}
+}
+
+// Both names are used by beta and share one visibility.
+pub use grouped::{first_reexport, second_reexport};
+
 mod sealed {
     /// Bounds the exported `Port`: stays `pub` (`private_bounds`).
     #[allow(unnameable_types, reason = "the sealed-trait pattern")]

@@ -14,7 +14,7 @@ use rustc_session::Session;
 use rustc_span::{BytePos, Span, Symbol};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
 };
 
@@ -267,7 +267,7 @@ pub fn report(cx: &LateContext<'_>, dir: &Path, context: &Context) {
         })
         .collect();
     let mut findings = Vec::new();
-    let mut emitted_spans: BTreeSet<Span> = BTreeSet::new();
+    let mut emitted_spans = HashSet::new();
     for local in definitions(tcx) {
         let Some(found) = key(tcx, local.to_def_id()) else {
             continue;
@@ -376,6 +376,12 @@ fn vis_span(
 ) -> Option<Span> {
     let span = match tcx.hir_node_by_def_id(local) {
         hir::Node::Item(item) => item.vis_span,
+        hir::Node::NestedUseTree(_) => {
+            tcx.hir_item(hir::ItemId {
+                owner_id: tcx.local_def_id_to_hir_id(local).owner,
+            })
+            .vis_span
+        }
         hir::Node::ImplItem(item) => item.vis_span()?,
         hir::Node::Field(field) => field.vis_span,
         hir::Node::ForeignItem(item) => item.vis_span,
