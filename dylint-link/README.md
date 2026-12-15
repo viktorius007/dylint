@@ -21,6 +21,8 @@ And set it as the linker in your library's `.cargo/config.toml` file, e.g.:
 linker = "dylint-link"
 ```
 
+If `$CARGO_HOME/config.toml` already sets a linker for a target triple, use the same triple in your library's config. Cargo gives that exact match priority over a `cfg(...)` linker entry. The library's exact match selects `dylint-link`, which then invokes the linker from `$CARGO_HOME/config.toml`.
+
 If your library uses `dylint-link` and the [`dylint_library!`] macro, then all you should have to do is implement the [`register_lints`] function. See the [examples] in this repository.
 
 [Dylint]: ..
