@@ -3,7 +3,7 @@ use clippy_utils::paths::{PathNS, lookup_path};
 use dylint_internal::match_def_path;
 use rustc_hir::{Safety, def_id::DefId};
 use rustc_lint::LateContext;
-use rustc_middle::ty::{self, TypeFolder, fast_reject::SimplifiedType};
+use rustc_middle::ty::{self, CallerBoundsIterator as _, TypeFolder, fast_reject::SimplifiedType};
 use rustc_span::{Symbol, symbol::sym};
 
 #[expect(clippy::too_many_lines)]
@@ -218,7 +218,7 @@ fn replace_ty_params_with_global_ty<'tcx>(
     .next()
     .unwrap();
     let global_adt_def = cx.tcx.adt_def(global_def_id);
-    let global_ty = ty::Ty::new_adt(cx.tcx, global_adt_def, ty::List::empty());
+    let global_ty = ty::Ty::new_adt(cx.tcx, global_adt_def, ty::GenericArgs::empty());
     ty::BottomUpFolder {
         tcx: cx.tcx,
         ty_op: |ty| {
@@ -244,7 +244,7 @@ fn peel_unwanted<'tcx>(
     loop {
         match ty.kind() {
             ty::Ref(_, referent_ty, _) => {
-                ty = *referent_ty;
+                ty = referent_ty;
                 continue;
             }
             ty::Adt(adt_def, substs) if match_def_path(cx, adt_def.did(), &BOX) => {
@@ -270,19 +270,24 @@ fn strip_as_ref<'tcx>(
     def_id: DefId,
     ty: ty::Ty<'tcx>,
 ) -> Option<ty::Ty<'tcx>> {
-    cx.tcx.param_env(def_id).caller_bounds().find_map(|clause| {
-        if let ty::ClauseKind::Trait(ty::TraitClause { trait_ref, .. }) =
-            clause.kind().skip_binder()
-            && cx.tcx.get_diagnostic_item(sym::AsRef) == Some(trait_ref.def_id)
-            && let [self_arg, subst_arg] = trait_ref.args.as_slice()
-            && self_arg.kind() == ty::GenericArgKind::Type(ty)
-            && let ty::GenericArgKind::Type(subst_ty) = subst_arg.kind()
-        {
-            Some(subst_ty)
-        } else {
-            None
-        }
-    })
+    cx.tcx
+        .param_env(def_id)
+        .caller_bounds()
+        .all_clauses_interned(cx.tcx)
+        .iter()
+        .find_map(|clause| {
+            if let ty::ClauseKind::Trait(ty::TraitClause { trait_ref, .. }) =
+                clause.kind().skip_binder()
+                && cx.tcx.get_diagnostic_item(sym::AsRef) == Some(trait_ref.def_id)
+                && let [self_arg, subst_arg] = trait_ref.args.as_slice()
+                && self_arg.kind() == ty::GenericArgKind::Type(ty)
+                && let ty::GenericArgKind::Type(subst_ty) = subst_arg.kind()
+            {
+                Some(subst_ty)
+            } else {
+                None
+            }
+        })
 }
 
 fn is_primitive_impl(path: &[&str]) -> bool {

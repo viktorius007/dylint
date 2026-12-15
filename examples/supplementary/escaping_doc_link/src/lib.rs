@@ -11,7 +11,7 @@ use cargo_metadata::{Metadata, MetadataCommand};
 use clippy_utils::diagnostics::span_lint;
 use once_cell::sync::OnceCell;
 use pulldown_cmark::{Options, Parser};
-use rustc_attr_ir::Attribute;
+use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_resolve::rustdoc::{DocFragment, add_doc_fragment, attrs_to_doc_fragments};
 use rustc_span::RealFileName;
@@ -74,6 +74,9 @@ impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
             return;
         };
 
+        let Attribute::Parsed(AttributeKind::DocComment { span, .. }) = attr else {
+            return;
+        };
         let (fragments, _) = attrs_to_doc_fragments(std::iter::once((attr, None)), true);
 
         let doc = assemble_doc_fragments(fragments);
@@ -104,12 +107,12 @@ impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
                     span_lint(
                         cx,
                         ESCAPING_DOC_LINK,
-                        attr.span(),
+                        *span,
                         "link refers to files outside of the package directory",
                     );
                 }
             } else {
-                span_lint(cx, ESCAPING_DOC_LINK, attr.span(), "broken link");
+                span_lint(cx, ESCAPING_DOC_LINK, *span, "broken link");
             }
         }
     }

@@ -26,8 +26,8 @@ use rustc_index::bit_set::DenseBitSet;
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::ty::{
-    self, ClauseKind, EarlyBinder, FnDef, FnSig, GenericArgsRef, Param, ParamTy, ProjectionClause,
-    Ty,
+    self, CallerBoundsIterator as _, ClauseKind, EarlyBinder, FnDef, FnSig, GenericArgs, Param,
+    ParamTy, ProjectionClause, Ty,
     adjustment::{Adjust, Adjustment, AutoBorrow},
 };
 use rustc_span::symbol::Symbol;
@@ -219,7 +219,7 @@ impl<'tcx> LateLintPass<'tcx> for UnnecessaryConversionForTrait {
                             outer_fn_sig,
                             outer_substs,
                             i,
-                            *param_ty,
+                            param_ty,
                             new_ty,
                         )
                     {
@@ -527,7 +527,7 @@ fn get_callee_generic_args_and_args<'tcx>(
     expr: &'tcx Expr<'tcx>,
 ) -> Option<(
     DefId,
-    GenericArgsRef<'tcx>,
+    GenericArgs<'tcx>,
     Option<&'tcx Expr<'tcx>>,
     &'tcx [Expr<'tcx>],
 )> {
@@ -536,7 +536,7 @@ fn get_callee_generic_args_and_args<'tcx>(
         && let ty::FnDef(callee_def_id, _) = callee_ty.kind()
     {
         let generic_args = cx.typeck_results().node_args(callee.hir_id);
-        return Some((*callee_def_id, generic_args, None, args));
+        return Some((callee_def_id, generic_args, None, args));
     }
     if let ExprKind::MethodCall(_, recv, args, _) = expr.kind
         && let Some(method_def_id) = cx.typeck_results().type_dependent_def_id(expr.hir_id)
@@ -562,7 +562,7 @@ fn peel_boxes<'tcx>(cx: &LateContext<'tcx>, mut expr: &'tcx Expr<'tcx>) -> &'tcx
             && matches!(inner_arg.kind, ExprKind::Array(_))
             && let callee_ty = cx.typeck_results().expr_ty(callee)
             && let FnDef(callee_def_id, _) = callee_ty.kind()
-            && match_def_path(cx, *callee_def_id, &WRITE_BOX_VIA_MOVE)
+            && match_def_path(cx, callee_def_id, &WRITE_BOX_VIA_MOVE)
         {
             expr = inner_arg;
             continue;
@@ -654,7 +654,7 @@ fn inner_arg_implements_traits<'tcx>(
     cx: &LateContext<'tcx>,
     callee_def_id: DefId,
     fn_sig: FnSig<'tcx>,
-    generic_args_with_expr_ty: GenericArgsRef<'tcx>,
+    generic_args_with_expr_ty: GenericArgs<'tcx>,
     arg_index: usize,
     param_ty: ParamTy,
     new_ty: Ty<'tcx>,
@@ -662,9 +662,14 @@ fn inner_arg_implements_traits<'tcx>(
     let destruct_trait_def_id = cx.tcx.lang_items().destruct_trait();
     let sized_trait_def_id = cx.tcx.lang_items().sized_trait();
 
-    let mut clauses = cx.tcx.param_env(callee_def_id).caller_bounds();
-    let projection_clauses = clauses
-        .clone()
+    let param_env = cx.tcx.param_env(callee_def_id);
+    let clauses = || {
+        param_env
+            .caller_bounds()
+            .all_clauses_interned(cx.tcx)
+            .iter()
+    };
+    let projection_clauses = clauses()
         .filter_map(|clause| {
             if let ClauseKind::Projection(projection_clause) = clause.kind().skip_binder() {
                 Some(projection_clause)
@@ -675,8 +680,7 @@ fn inner_arg_implements_traits<'tcx>(
         .collect::<Vec<_>>();
 
     // If no traits were found, or only the `Destruct`, `Sized`, or `Any` traits were found, return.
-    if clauses
-        .clone()
+    if clauses()
         .filter_map(|clause| {
             if let ClauseKind::Trait(trait_clause) = clause.kind().skip_binder()
                 && trait_clause.trait_ref.self_ty() == param_ty.to_ty(cx.tcx)
@@ -695,7 +699,7 @@ fn inner_arg_implements_traits<'tcx>(
         return false;
     }
 
-    let mut substs_with_new_ty = generic_args_with_expr_ty.to_vec();
+    let mut substs_with_new_ty = generic_args_with_expr_ty.as_slice().to_vec();
 
     if !replace_types(
         cx,
@@ -709,9 +713,10 @@ fn inner_arg_implements_traits<'tcx>(
         return false;
     }
 
-    clauses.all(|clause| {
+    let substs = cx.tcx.mk_args(&substs_with_new_ty);
+    clauses().all(|clause| {
         let instantiated_clause = EarlyBinder::bind(cx.tcx, clause)
-            .instantiate(cx.tcx, substs_with_new_ty.as_slice())
+            .instantiate(cx.tcx, substs)
             .skip_norm_wip();
         let obligation = Obligation::new(
             cx.tcx,
@@ -780,7 +785,7 @@ fn replace_types<'tcx>(
                     ) && substs[term_param_ty.index as usize]
                         != ty::GenericArg::from(projected_ty)
                     {
-                        deque.push_back((*term_param_ty, projected_ty));
+                        deque.push_back((term_param_ty, projected_ty));
                     }
                 }
             }
