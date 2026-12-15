@@ -30,8 +30,7 @@ pub fn clippy_repository(quiet: bool) -> Result<Rc<Repository>> {
                 "DYLINT_CLIPPY_REPO contains `{}`, which is not absolute",
                 path.display()
             );
-            // EricLiu2000: Revision searches change HEAD and the worktree. Keep the supplied
-            // repository unchanged, and clone only from its local object database.
+            // Keep the supplied repository unchanged and clone from its local object database.
             let source = Repository::open(&path).with_context(|| {
                 format!(
                     "{} must point to a Git repository: `{}`",

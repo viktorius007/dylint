@@ -19,16 +19,8 @@ pub fn clippy_utils_version_from_rust_version(rust_version: &str) -> Result<Vers
         .map_err(Into::into)
 }
 
-#[allow(clippy::module_name_repetitions)]
-pub fn clippy_utils_package_version(path: &Path) -> Result<Version> {
-    let cargo_toml = path.join("clippy_utils/Cargo.toml");
-    let contents = read_to_string(&cargo_toml).with_context(|| {
-        format!(
-            "`read_to_string` failed for `{}`",
-            cargo_toml.to_string_lossy(),
-        )
-    })?;
-    let table = toml::from_str::<toml::Table>(&contents)?;
+fn clippy_utils_package_version(contents: &str) -> Result<Version> {
+    let table = toml::from_str::<toml::Table>(contents)?;
     let version = table
         .get("package")
         .and_then(toml::Value::as_table)
@@ -76,7 +68,11 @@ pub fn toolchain_channel(path: &Path) -> Result<String> {
     let Some((_, contents)) = read_rust_toolchain_file(path)? else {
         bail!("Could not find rust-toolchain file at `{}`", path.display());
     };
-    let table = toml::from_str::<toml::Table>(&contents)?;
+    parse_toolchain_channel(&contents)
+}
+
+fn parse_toolchain_channel(contents: &str) -> Result<String> {
+    let table = toml::from_str::<toml::Table>(contents)?;
     table
         .get("toolchain")
         .and_then(toml::Value::as_table)

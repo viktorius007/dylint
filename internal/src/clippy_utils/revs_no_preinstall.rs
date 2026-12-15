@@ -1,14 +1,39 @@
-use super::{clippy_utils_package_version, repository::clippy_repository, toolchain_channel};
-use crate::git2::{Commit, ObjectType, Oid, Repository};
+use super::{clippy_utils_package_version, parse_toolchain_channel, repository::clippy_repository};
+use crate::git2::{Commit, Oid, Repository};
 use anyhow::{Context, Result, anyhow};
 use semver::Version;
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Rev {
     pub version: Version,
     pub channel: String,
     pub oid: Oid,
+}
+
+impl Rev {
+    fn from_commit(repository: &Repository, commit: &Commit<'_>) -> Result<Self> {
+        let oid = commit.id();
+        let tree = commit.tree()?;
+        let manifest_entry = tree.get_path(Path::new("clippy_utils/Cargo.toml"))?;
+        let toolchain_entry = tree
+            .get_name("rust-toolchain")
+            .or_else(|| tree.get_name("rust-toolchain.toml"))
+            .ok_or_else(|| {
+                anyhow!("Could not find a rust-toolchain file in Clippy revision `{oid}`")
+            })?;
+        let manifest = repository.find_blob(manifest_entry.id())?;
+        let toolchain = repository.find_blob(toolchain_entry.id())?;
+        let version = clippy_utils_package_version(std::str::from_utf8(manifest.content())?)
+            .with_context(|| format!("Could not read Clippy version from revision `{oid}`"))?;
+        let channel = parse_toolchain_channel(std::str::from_utf8(toolchain.content())?)
+            .with_context(|| format!("Could not read Clippy toolchain from revision `{oid}`"))?;
+        Ok(Self {
+            version,
+            channel,
+            oid,
+        })
+    }
 }
 
 pub struct Revs {
@@ -21,7 +46,7 @@ enum Filter {
 }
 
 pub struct RevIter<'revs> {
-    repository: Rc<Repository>,
+    repository: &'revs Repository,
     commit: Commit<'revs>,
     curr_rev: Option<Rev>,
     filter: Filter,
@@ -44,29 +69,12 @@ impl Revs {
 
     #[allow(clippy::iter_not_returning_iterator)]
     fn iter(&self, filter: Filter) -> Result<RevIter<'_>> {
-        let path = self
-            .repository
-            .workdir()
-            .ok_or_else(|| anyhow!("Could not get working directory"))?;
-        let object = {
-            let head = self.repository.head()?;
-            let oid = head.target().ok_or_else(|| anyhow!("Could not get HEAD"))?;
-            self.repository.find_object(oid, Some(ObjectType::Commit))?
-        };
-        let commit = object
-            .as_commit()
-            .ok_or_else(|| anyhow!("Object is not a commit"))?;
-        let version = clippy_utils_package_version(path)?;
-        let channel = toolchain_channel(path)?;
-        let oid = commit.id();
+        let commit = self.repository.head()?.peel_to_commit()?;
+        let curr_rev = Some(Rev::from_commit(&self.repository, &commit)?);
         Ok(RevIter {
-            repository: self.repository.clone(),
-            commit: commit.clone(),
-            curr_rev: Some(Rev {
-                version,
-                channel,
-                oid,
-            }),
+            repository: &self.repository,
+            commit,
+            curr_rev,
             filter,
         })
     }
@@ -86,37 +94,14 @@ impl Iterator for RevIter<'_> {
                 let curr_rev = if let Some(rev) = self.curr_rev.take() {
                     rev
                 } else {
-                    let path = self
-                        .repository
-                        .workdir()
-                        .ok_or_else(|| anyhow!("Could not get working directory"))?;
                     // smoelius: Note that this is not `git log`'s default behavior. Rather, this
                     // behavior corresponds to:
                     //   git log --first-parent
-                    let commit = if let Some(commit) = self.commit.parents().next() {
-                        self.commit = commit.clone();
-                        commit
-                    } else {
+                    let Some(commit) = self.commit.parents().next() else {
                         return Ok(None);
                     };
-                    self.repository
-                        .checkout_tree(commit.as_object(), None)
-                        .with_context(|| {
-                            format!("`checkout_tree` failed for `{:?}`", commit.as_object())
-                        })?;
-                    self.repository
-                        .set_head_detached(commit.id())
-                        .with_context(|| {
-                            format!("`set_head_detached` failed for `{}`", commit.id())
-                        })?;
-                    let version = clippy_utils_package_version(path)?;
-                    let channel = toolchain_channel(path)?;
-                    let oid = commit.id();
-                    Rev {
-                        version,
-                        channel,
-                        oid,
-                    }
+                    self.commit = commit;
+                    Rev::from_commit(self.repository, &self.commit)?
                 };
                 #[allow(clippy::collapsible_if)]
                 if let Some(prev_rev) = prev_rev {
@@ -177,9 +162,6 @@ mod tests {
         ]
     });
 
-    // smoelius: To reiterate a comment from package_options/mod.rs, the `find` below is an
-    // iterative search and it is causing this test to become increasingly slow. As of this writing,
-    // the test takes around two minutes. The search should be a binary search.
     #[test]
     fn versions() {
         for example in &*VERSION_EXAMPLES {
