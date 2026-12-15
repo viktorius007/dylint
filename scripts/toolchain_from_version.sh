@@ -11,7 +11,14 @@ VERSION="$1"
 
 TMP="$(mktemp -d)"
 
-git clone --branch rust-"$VERSION" 'https://github.com/rust-lang/rust-clippy' "$TMP" 2>/dev/null
+(
+    git_local_env=$(git rev-parse --local-env-vars)
+    while IFS= read -r name; do
+        unset "$name"
+    done <<< "$git_local_env"
+    unset GIT_QUARANTINE_PATH
+    git clone --branch rust-"$VERSION" 'https://github.com/rust-lang/rust-clippy' "$TMP" 2>/dev/null
+)
 cd "$TMP"
 
 # smoelius: Clippy renamed its `rust-toolchain` files to `rust-toolchain.toml` in this commit:

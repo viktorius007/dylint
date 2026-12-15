@@ -10,6 +10,35 @@ use std::{
 // https://doc.rust-lang.org/cargo/reference/config.html#netretry
 const N_RETRIES: usize = 2;
 
+/// Creates a Git command for a different repository than the caller's.
+#[must_use]
+pub fn git_command() -> Command {
+    let mut command = Command::new("git");
+    // viktorius007: Match `git rev-parse --local-env-vars` without spawning an extra process.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    // viktorius007: Receive hooks also inherit this marker, which blocks ref updates.
+    command.env_remove("GIT_QUARANTINE_PATH");
+    command
+}
+
 // smoelius: I think I may have run into https://github.com/libgit2/libgit2/issues/5294 a few times,
 // but I don't know of a good general-purpose solution. TODO: Investigate whether/how Cargo's
 // wrappers handle this.
@@ -31,7 +60,7 @@ pub fn clone(url: &str, refname: &str, path: &Path, quiet: bool) -> Result<Repos
 }
 
 fn clone_with_cli(url: &str, path: &Path, quiet: bool) -> Result<Repository> {
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command.args(["clone", url, &path.to_string_lossy()]);
     if quiet {
         command.args(["--quiet"]);
