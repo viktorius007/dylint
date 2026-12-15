@@ -202,6 +202,10 @@
 //! [supplementary]: https://github.com/trailofbits/dylint/tree/master/examples/supplementary
 
 #![feature(rustc_private)]
+// `declare_lint!` below needs `allow_internal_unstable`. rustc reports that feature as internal, and
+// as unused on a compiler older than the one `declare_lint!` is defined for.
+#![allow(internal_features, unused_features)]
+#![feature(allow_internal_unstable)]
 #![allow(clippy::useless_attribute)]
 #![cfg_attr(dylint_lib = "general", allow(crate_wide_allow))]
 #![cfg_attr(
@@ -237,9 +241,43 @@ pub use pastey as paste;
 #[doc(hidden)]
 pub use rustc_session::{declare_lint, declare_lint_pass, impl_lint_pass};
 
-#[rustversion::since(2026-08-21)]
+#[rustversion::all(since(2026-08-21), before(2026-10-21))]
 #[doc(hidden)]
 pub use rustc_lint_defs::{declare_lint, declare_lint_pass, impl_lint_pass};
+
+#[rustversion::since(2026-10-21)]
+#[doc(hidden)]
+pub use rustc_lint_defs::{declare_lint_pass, impl_lint_pass};
+
+#[rustversion::since(2026-10-21)]
+#[doc(hidden)]
+pub mod __rustc_lint_defs {
+    pub use rustc_lint_defs::*;
+}
+
+// Since rust-lang/rust#164699 (merged 2026-10-21), rustc's `declare_lint!` leaves the remaining
+// `Lint` fields to their defaults with `..`. That syntax compiles only in a crate that enables
+// `default_field_values`, or in tokens from a macro that is allowed to use it. This macro is
+// allowed, so a lint library needs no feature attribute of its own. Arguments beyond the lint's
+// name, level, and description are passed to rustc's macro unchanged.
+#[rustversion::since(2026-10-21)]
+#[doc(hidden)]
+#[macro_export]
+#[allow_internal_unstable(default_field_values)]
+macro_rules! declare_lint {
+    ($(#[$attr:meta])* $vis:vis $NAME:ident, $Level:ident, $desc:expr $(,)?) => {
+        $(#[$attr])*
+        $vis static $NAME: &$crate::__rustc_lint_defs::Lint = &$crate::__rustc_lint_defs::Lint {
+            name: stringify!($NAME),
+            default_level: $crate::__rustc_lint_defs::$Level,
+            desc: $desc,
+            ..
+        };
+    };
+    ($($tokens:tt)*) => {
+        $crate::__rustc_lint_defs::declare_lint!($($tokens)*);
+    };
+}
 
 // smoelius: Including `extern crate rustc_driver` causes the library to link against
 // `librustc_driver.so`, which dylint-driver also links against. So, essentially, the library uses
@@ -319,7 +357,7 @@ macro_rules! __declare_and_register_lint {
             }
         }
 
-        $crate::declare_lint!($(#[$attr])* $vis $NAME, $Level, $desc);
+        $crate::declare_lint!($(#[$attr])* $vis $NAME, $Level, $desc,);
     };
 }
 
