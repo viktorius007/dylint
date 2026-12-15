@@ -180,3 +180,25 @@ mod nested_use_tree {
         let _ = sink();
     }
 }
+
+// A path written by a derive carries the span of the attribute that asked for it, so the span is
+// no expansion; the item the derive writes is marked `#[automatically_derived]`.
+mod derived_from {
+    use core::error;
+    use core::fmt;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("wrapped")]
+    pub struct Wrapped(#[from] Inner);
+
+    #[derive(Debug)]
+    pub struct Inner;
+
+    impl fmt::Display for Inner {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("inner")
+        }
+    }
+
+    impl error::Error for Inner {}
+}

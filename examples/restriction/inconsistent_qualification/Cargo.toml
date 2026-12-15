@@ -20,6 +20,7 @@ dylint_linting = { path = "../../../utils/linting" }
 
 [dev-dependencies]
 diesel = { workspace = true }
+thiserror = { workspace = true }
 
 dylint_testing = { path = "../../../utils/testing" }
 

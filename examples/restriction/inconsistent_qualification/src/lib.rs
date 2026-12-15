@@ -6,6 +6,7 @@ extern crate rustc_middle;
 extern crate rustc_span;
 
 use clippy_utils::diagnostics::span_lint_and_note;
+use clippy_utils::in_automatically_derived;
 use rustc_hir::{
     HirId, Item, ItemKind, Node, OwnerNode, Path, PathSegment, UseKind, UsePath, UseTree,
     def::{DefKind, Res},
@@ -68,7 +69,10 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
     fn check_path(&mut self, cx: &LateContext<'tcx>, path: &Path<'tcx>, hir_id: HirId) {
         // smoelius: On the Dylint source code itself, simply checking
         // `path.span.in_derive_expansion()` isn't sufficient to prevent false positives.
+        // A derive can give a path it writes the span of the attribute that asked for it
+        // (`thiserror`'s `#[from]`), so the span is no expansion; the impl it writes is marked.
         if !path.span.from_expansion()
+            && !in_automatically_derived(cx.tcx, hir_id)
             && !cx
                 .tcx
                 .hir_parent_iter(hir_id)
