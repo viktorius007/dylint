@@ -21,55 +21,74 @@ permissions:
   contents: read
 
 jobs:
-  check-up-to-dateness:
-    outputs:
-      is-up-to-date: ${{ steps.main.outputs.is-up-to-date }}
-
-    runs-on: ubuntu-latest
-
-    steps:
-      - id: main
-        uses: trailofbits/check-up-to-dateness@v2
-
-  # Deciding which packages to test before the matrix is expanded avoids starting jobs
-  # for the expensive tests only for them to exit immediately.
+  # PRs get quick feedback. The merge queue tests the merge group with the full matrix,
+  # even if the PR was already up to date when it entered the queue.
   packages:
-    needs: [check-up-to-dateness]
-
-    if: needs.check-up-to-dateness.outputs.is-up-to-date != 'true'
-
     runs-on: ubuntu-latest
 
     outputs:
+      environments: ${{ steps.packages.outputs.environments }}
       packages: ${{ steps.packages.outputs.packages }}
+      scheduled: ${{ steps.packages.outputs.scheduled }}
 
     steps:
       - uses: actions/checkout@v7
+        if: github.event_name == 'merge_group'
         with:
           fetch-depth: 0
 
       - id: packages
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
+          ENVIRONMENTS='["ubuntu-latest", "macos-latest", "windows-latest"]'
           PACKAGES='["cargo-dylint", "dylint_examples", "other"]'
-          if [[ '${{ github.event_name }}' = 'schedule' || '${{ github.event_name }}' = 'workflow_dispatch' ]] ||
-            git diff --name-only ${{ github.event.pull_request.base.sha }} | grep -w 'expensive'
-          then
+          EXPENSIVE=false
+          SCHEDULED=false
+
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              ENVIRONMENTS='["ubuntu-latest"]'
+              PACKAGES='["cargo-dylint"]'
+              ;;
+            merge_group)
+              EXPENSIVE_FILES=$(git diff --name-only "$BASE_SHA" HEAD -- expensive/)
+              SCHEDULED_FILES=$(git diff --name-only "$BASE_SHA" HEAD -- scheduled/)
+              if [[ -n "$EXPENSIVE_FILES" ]]; then
+                EXPENSIVE=true
+              fi
+              if [[ -n "$SCHEDULED_FILES" ]]; then
+                SCHEDULED=true
+              fi
+              ;;
+            schedule|workflow_dispatch)
+              EXPENSIVE=true
+              SCHEDULED=true
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
+
+          if [[ "$EXPENSIVE" = true ]]; then
             PACKAGES='["cargo-dylint", "dylint_examples", "expensive-auto_correct", "expensive-alpine", "expensive-boundary_toolchains", "expensive-custom_toolchain", "other"]'
           fi
-          echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+          {
+            echo "environments=$ENVIRONMENTS"
+            echo "packages=$PACKAGES"
+            echo "scheduled=$SCHEDULED"
+          } >> "$GITHUB_OUTPUT"
 
   test:
     # Name jobs by environment and package only, rather than by every value in the matrix entry.
     name: test (${{ matrix.environment }}, ${{ matrix.package }})
 
-    needs: [check-up-to-dateness, packages]
-
-    if: needs.check-up-to-dateness.outputs.is-up-to-date != 'true'
+    needs: packages
 
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        environment: [ubuntu-latest, macos-latest, windows-latest]
+        environment: ${{ fromJSON(needs.packages.outputs.environments) }}
         package: ${{ fromJSON(needs.packages.outputs.packages) }}
         # Per-suite setup. Every job installs `cargo-nested`; the other tools are installed only
         # for the suites whose tests use them.
@@ -126,6 +145,7 @@ jobs:
         run: rustup update
 
       - name: Install dylint-link
+        if: matrix.package != 'cargo-dylint-markdown-link-check'
         run: cargo install --path ./dylint-link --features=__copy_library_disabled_by_default --force
 
       - uses: taiki-e/install-action@v2.90.19
@@ -164,10 +184,11 @@ jobs:
 
       - name: Install nightly rustfmt
         if: ${{ matrix.rustfmt }}
-        run: rustup component add rustfmt --toolchain nightly
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
 
       # smoelius: The next step avoids tests having to use `rustup` concurrently.
       - name: Preinstall toolchains
+        if: github.event_name != 'pull_request' && matrix.package != 'cargo-dylint-markdown-link-check'
         run: cargo run -p dylint_internal --bin preinstall-toolchains
 
       # smoelius: Toolchain nightly-2026-08-05 is needed for cargo-rdme 2.2.0.
@@ -178,6 +199,7 @@ jobs:
           rustup component add llvm-tools-preview rustc-dev --toolchain nightly-2026-08-05
 
       - name: Fetch dependencies
+        if: github.event_name != 'pull_request' && matrix.package != 'cargo-dylint-markdown-link-check'
         run: cargo nested fetch
 
       - name: Test
@@ -185,13 +207,27 @@ jobs:
           if [[ '${{ matrix.package }}' =~ ^cargo-dylint ]]; then
             case '${{ matrix.package }}' in
               cargo-dylint)
-                cargo test -p cargo-dylint --no-default-features --features=cargo-cli
+                TEST_ARGS=()
+                if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then
+                  # Exercise one real lint build and the fast CLI regressions.
+                  TEST_ARGS=(-- --exact
+                    library_packages::metadata_respects_lockfile_flags
+                    library_packages::libraries_dir_must_be_absolute
+                    library_packages::target_dir
+                    tests::verify_cli
+                    warn::no_libraries_were_found
+                    warn::nothing_to_do
+                  )
+                fi
+                cargo test -p cargo-dylint --no-default-features --features=cargo-cli "${TEST_ARGS[@]}"
                 ;;
               cargo-dylint-ci)
-                cargo test -p cargo-dylint --test ci
-                if [[ '${{ github.event_name }}' = 'schedule' || '${{ github.event_name }}' = 'workflow_dispatch' ]] ||
-                  git diff --name-only ${{ github.event.pull_request.base.sha }} | grep -w 'scheduled'
-                then
+                TEST_ARGS=()
+                if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then
+                  TEST_ARGS=(-- --exact --skip hack_each_feature_udeps --skip lint --skip msrv)
+                fi
+                cargo test -p cargo-dylint --test ci "${TEST_ARGS[@]}"
+                if [[ '${{ needs.packages.outputs.scheduled }}' = true ]]; then
                   cargo test -p scheduled
                 fi
                 ;;

@@ -61,7 +61,13 @@ pub fn get(opts: &opts::Dylint, toolchain: &str) -> Result<PathBuf> {
 
     let driver = driver_dir.join("dylint-driver");
     if !driver.exists() || is_outdated(opts, toolchain, &driver)? {
-        build(opts, toolchain, &driver_dir)?;
+        let _lock = flock::lock_path(&driver_dir)
+            .with_context(|| format!("Could not lock `{}`", driver_dir.display()))?;
+
+        // Another process may have built the driver while we waited for the lock.
+        if !driver.exists() || is_outdated(opts, toolchain, &driver)? {
+            build(opts, toolchain, &driver_dir)?;
+        }
     }
 
     Ok(driver)
@@ -186,9 +192,6 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
     let named_temp_file =
         NamedTempFile::new_in(driver_dir).with_context(|| "Could not create temporary file")?;
 
-    let lock = flock::lock_path(driver_dir)
-        .with_context(|| format!("Could not lock `{}`", driver_dir.display()))?;
-
     copy(&binary, &named_temp_file).with_context(|| {
         format!(
             "Could not copy `{}` to `{}`",
@@ -211,8 +214,6 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
     // dropping the lock. If another process tries to execute the file while this one still holds a
     // writable handle, that other process will get "Text file busy".
     named_temp_file.into_temp_path().persist(&driver)?;
-
-    drop(lock);
 
     Ok(())
 }
