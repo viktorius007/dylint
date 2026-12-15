@@ -2,6 +2,11 @@
 
 This file records user-facing changes to packages `cargo_dylint`, `dylint`, `dylint_driver`, `dylint-link`, `dylint_linting`, and `dylint_testing`. If a change to one of those packages is missing, please [open an issue](https://github.com/trailofbits/dylint/issues).
 
+## Unreleased
+
+- `dylint_linting`: define `declare_lint!` in the crate for compilers from 2026-10-21 on, so that a lint library needs no `#![feature(default_field_values)]`; rustc's `declare_lint!` writes `..` in the `Lint` value since [rust-lang/rust#164699](https://github.com/rust-lang/rust/pull/164699) ([370fdd5](https://github.com/viktorius007/dylint/commit/370fdd5954518a24fa47af333dd4d318dd9a85b4))
+- Example lint libraries build on `nightly-2026-12-10`
+
 ## 6.6.0
 
 - FEATURE: Expand a leading `~` path component in `DYLINT_CLIPPY_REPO`, `DYLINT_HOME`, `DYLINT_LIBRARIES_DIR`, and each entry in `DYLINT_LIBRARY_PATH` (deprecated) ([1075d04](https://github.com/trailofbits/dylint/commit/1075d04593e7911f098448fcb9868fce02085669))

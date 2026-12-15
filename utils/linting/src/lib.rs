@@ -202,8 +202,8 @@
 //! [supplementary]: https://github.com/trailofbits/dylint/tree/master/examples/supplementary
 
 #![feature(rustc_private)]
-// `declare_lint!` below needs `allow_internal_unstable`. rustc reports that feature as internal, and
-// as unused on a compiler older than the one `declare_lint!` is defined for.
+// `declare_lint!` below needs `allow_internal_unstable`. rustc reports that feature as internal,
+// and as unused on a compiler older than the one `declare_lint!` is defined for.
 #![allow(internal_features, unused_features)]
 #![feature(allow_internal_unstable)]
 #![allow(clippy::useless_attribute)]
