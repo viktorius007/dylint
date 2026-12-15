@@ -6,7 +6,7 @@ use crate::facts::{
     UseFact,
 };
 use rustc_ast::attr::AttributeExt;
-use rustc_attr_ir::find_attr;
+use rustc_attr_ir::{find_attr, lint::LintCheckKind};
 use rustc_hir::{
     AnonConst, Arm, BodyId, ConstBlock, Expr, ExprKind, FieldDef, HirId, ItemKind, Node as HirNode,
     OwnerNode, Pat, PatExpr, PatExprKind, PatKind, Path, QPath, StructTailExpr, UseKind, UseTree,
@@ -322,7 +322,7 @@ fn names(cx: &LateContext<'_>, collector: &mut Collector, decls: &[Decl], root: 
         let doc: String = tcx
             .hir_attrs(hir_id)
             .iter()
-            .filter_map(AttributeExt::doc_str)
+            .filter_map(|attr| attr.doc_str_and_fragment_kind().map(|(doc, _, _)| doc))
             .map(|doc| doc.to_string())
             .collect::<Vec<_>>()
             .join("\n");
@@ -482,7 +482,7 @@ fn graph(cx: &LateContext<'_>, collector: &mut Collector) -> Graph {
                 if matches!(tcx.def_kind(impl_id), DefKind::Impl { of_trait: true }) {
                     let trait_id = tcx.impl_trait_id(impl_id);
                     let ignored = tcx.is_automatically_derived(impl_id.to_def_id())
-                        && find_attr!(tcx, trait_id, RustcTrivialFieldReads);
+                        && find_attr!(tcx, trait_id, RustcTrivialFieldReads(..));
                     let trait_item = tcx
                         .trait_item_of(local.to_def_id())
                         .and_then(DefId::as_local)
@@ -559,7 +559,7 @@ impl Collector {
             let Some(ty) = arg.as_type() else { continue };
             match ty.kind() {
                 Adt(adt, _) => self.record(tcx, adt.did(), from),
-                FnDef(def_id, _) | Foreign(def_id) => self.record(tcx, *def_id, from),
+                FnDef(def_id, _) | Foreign(def_id) => self.record(tcx, def_id, from),
                 Dynamic(predicates, ..) => {
                     if let Some(principal) = predicates.principal_def_id() {
                         self.record(tcx, principal, from);
@@ -1058,11 +1058,12 @@ fn pin_reason(cx: &LateContext<'_>, local: LocalDefId) -> Option<String> {
     let mut current = Some(local);
     while let Some(id) = current {
         let hir_id = tcx.local_def_id_to_hir_id(id);
-        for attr in tcx.hir_attrs(hir_id) {
-            if !attr.has_name(sym::expect) {
+        let lint_checks = find_attr!(tcx.hir_attrs(hir_id), LintCheck(checks) => checks);
+        for check in lint_checks.into_iter().flatten() {
+            if !matches!(check.kind, LintCheckKind::Expect) {
                 continue;
             }
-            let Ok(text) = tcx.sess.source_map().span_to_snippet(attr.span()) else {
+            let Ok(text) = tcx.sess.source_map().span_to_snippet(check.attr_span) else {
                 return Some("it is in scope of an `#[expect]` the lint cannot read".to_owned());
             };
             for lint in lint_paths(&text) {
@@ -1102,7 +1103,7 @@ fn ty_components(ty: Ty<'_>, out: &mut Vec<DefId>) {
         let Some(ty) = arg.as_type() else { continue };
         match ty.kind() {
             Adt(adt, _) => out.push(adt.did()),
-            FnDef(def_id, _) | Foreign(def_id) => out.push(*def_id),
+            FnDef(def_id, _) | Foreign(def_id) => out.push(def_id),
             Dynamic(predicates, ..) => {
                 if let Some(principal) = predicates.principal_def_id() {
                     out.push(principal);
@@ -1430,7 +1431,23 @@ impl<'tcx> Visitor<'tcx> for Marker<'_, 'tcx> {
 
     fn visit_arm(&mut self, arm: &'tcx Arm<'tcx>) {
         let len = self.ignore_variants.len();
-        self.ignore_variants.extend(arm.pat.necessary_variants());
+        arm.pat.walk(|pat| match &pat.kind {
+            PatKind::Or(_) => false,
+            PatKind::Expr(PatExpr {
+                kind: PatExprKind::Path(QPath::Resolved(_, path)),
+                ..
+            })
+            | PatKind::TupleStruct(QPath::Resolved(_, path), ..)
+            | PatKind::Struct(QPath::Resolved(_, path), ..) => {
+                if let Res::Def(DefKind::Variant | DefKind::Ctor(CtorOf::Variant, ..), id) =
+                    path.res
+                {
+                    self.ignore_variants.push(id);
+                }
+                true
+            }
+            _ => true,
+        });
         intravisit::walk_arm(self, arm);
         self.ignore_variants.truncate(len);
     }
@@ -1698,7 +1715,7 @@ fn self_adt(tcx: TyCtxt<'_>, impl_id: LocalDefId) -> Option<DefId> {
         .kind()
     {
         Adt(adt, _) => Some(adt.did()),
-        Foreign(def_id) => Some(*def_id),
+        Foreign(def_id) => Some(def_id),
         _ => None,
     }
 }
