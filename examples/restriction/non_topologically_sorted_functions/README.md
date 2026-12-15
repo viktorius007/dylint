@@ -35,6 +35,12 @@ fn bar() {}
 
 - `check_test_functions: bool` (default `false`): Include functions marked with `#[test]` in
   the ordering checks.
+- `impl_blocks_before_functions: bool` (default `false`): Drop every constraint that would
+  put a module-level function before an `impl` block. Set this when another rule already
+  places all `impl` blocks before all module-level functions, as Clippy's
+  `arbitrary_source_item_ordering` does with its default module item groupings. Without
+  it, a module-level function that calls a method of a type defined in the same module
+  cannot satisfy both rules.
 
 ### Known problems
 

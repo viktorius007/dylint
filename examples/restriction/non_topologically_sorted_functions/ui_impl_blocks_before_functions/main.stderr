@@ -1,0 +1,31 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/main.rs:14:5
+   |
+LL | /     fn clamp(&self) -> u32 {
+LL | |         self.0.min(10)
+LL | |     }
+   | |_____^ function `Counter::clamp` should be defined after `Counter::get`
+   |
+   = help: move Counter::clamp's definition to later in the impl block
+note: `Counter::clamp` is called from `Counter::get` here
+  --> $DIR/main.rs:19:9
+   |
+LL |         self.clamp()
+   |         ^^^^^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+
+warning: function definitions are not topologically sorted
+  --> $DIR/main.rs:40:1
+   |
+LL | fn late() {}
+   | ^^^^^^^^^^^^ function `late` should be defined after `uses_late`
+   |
+   = help: move late's definition to later in the module
+note: `late` is called from `uses_late` here
+  --> $DIR/main.rs:43:5
+   |
+LL |     late();
+   |     ^^^^^^
+
+warning: 2 warnings emitted
+

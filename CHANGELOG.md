@@ -6,6 +6,7 @@ This file records user-facing changes to packages `cargo_dylint`, `dylint`, `dyl
 
 - `dylint_linting`: define `declare_lint!` in the crate for compilers from 2026-10-21 on, so that a lint library needs no `#![feature(default_field_values)]`; rustc's `declare_lint!` writes `..` in the `Lint` value since [rust-lang/rust#164699](https://github.com/rust-lang/rust/pull/164699) ([370fdd5](https://github.com/viktorius007/dylint/commit/370fdd5954518a24fa47af333dd4d318dd9a85b4))
 - Example lint libraries build on `nightly-2026-12-10`
+- `non_topologically_sorted_functions`: add the `impl_blocks_before_functions` option, which drops every constraint that would put a module-level function before an `impl` block; Clippy's `arbitrary_source_item_ordering` with its default module item groupings requires the opposite order
 
 ## 6.6.0
 

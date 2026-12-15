@@ -56,6 +56,12 @@ dylint_linting::impl_late_lint! {
     ///
     /// - `check_test_functions: bool` (default `false`): Include functions marked with `#[test]` in
     ///   the ordering checks.
+    /// - `impl_blocks_before_functions: bool` (default `false`): Drop every constraint that would
+    ///   put a module-level function before an `impl` block. Set this when another rule already
+    ///   places all `impl` blocks before all module-level functions, as Clippy's
+    ///   `arbitrary_source_item_ordering` does with its default module item groupings. Without
+    ///   it, a module-level function that calls a method of a type defined in the same module
+    ///   cannot satisfy both rules.
     ///
     /// ### Known problems
     ///
@@ -73,6 +79,7 @@ dylint_linting::impl_late_lint! {
 #[serde(default)]
 struct Config {
     check_test_functions: bool,
+    impl_blocks_before_functions: bool,
 }
 
 struct NonTopologicallySortedFunctions {
@@ -206,7 +213,8 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
             return;
         }
 
-        let mut constraints = ConstraintGraph::new(function_unit_map);
+        let mut constraints =
+            ConstraintGraph::new(function_unit_map, self.config.impl_blocks_before_functions);
         let mut calls = Vec::new();
 
         for caller_id in def_order {
@@ -461,17 +469,33 @@ struct ConstraintGraph {
     unit_dag: Dag<LocalDefId, ()>,
     unit_node_indices: HashMap<LocalDefId, NodeIndex>,
     function_unit_map: HashMap<LocalDefId, LocalDefId>,
+    /// Whether another rule already places every `impl` block before every module-level
+    /// function.
+    impl_blocks_before_functions: bool,
 }
 
 impl ConstraintGraph {
-    fn new(function_unit_map: HashMap<LocalDefId, LocalDefId>) -> Self {
+    fn new(
+        function_unit_map: HashMap<LocalDefId, LocalDefId>,
+        impl_blocks_before_functions: bool,
+    ) -> Self {
         Self {
             function_unit_map,
+            impl_blocks_before_functions,
             ..Self::default()
         }
     }
 
     fn add(&mut self, before: LocalDefId, after: LocalDefId, reason: ConstraintReason) -> bool {
+        // A constraint that puts a module-level function before an `impl` block contradicts the
+        // fixed layout, so it is rejected like a constraint that would close a cycle.
+        if self.impl_blocks_before_functions
+            && !self.is_in_impl_block(before)
+            && self.is_in_impl_block(after)
+        {
+            return false;
+        }
+
         let before_index = *self
             .function_node_indices
             .entry(before)
@@ -527,6 +551,10 @@ impl ConstraintGraph {
         added
     }
 
+    fn is_in_impl_block(&self, function: LocalDefId) -> bool {
+        self.unit_of(function) != function
+    }
+
     fn unit_of(&self, function: LocalDefId) -> LocalDefId {
         // Callees outside the current module are not collected as movable units. Keep treating
         // them as individual nodes, as the function graph already does.
@@ -577,6 +605,13 @@ fn ui_check_test_functions() {
     dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), "ui_check_test_functions")
         .rustc_flags(["--test"])
         .dylint_toml("non_topologically_sorted_functions.check_test_functions = true")
+        .run();
+}
+
+#[test]
+fn ui_impl_blocks_before_functions() {
+    dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), "ui_impl_blocks_before_functions")
+        .dylint_toml("non_topologically_sorted_functions.impl_blocks_before_functions = true")
         .run();
 }
 
