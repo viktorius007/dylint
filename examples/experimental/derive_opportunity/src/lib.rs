@@ -17,12 +17,13 @@ use clippy_utils::{
     source::snippet_indent,
     ty::{implements_trait, implements_trait_with_env},
 };
+use dylint_linting::declare_lint;
 use once_cell::sync::OnceCell;
 use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_errors::Applicability;
 use rustc_hir::{Item, ItemKind, def_id::DefId};
-use rustc_lint::{LateContext, LateLintPass, LintStore, declare_lint, impl_lint_pass};
+use rustc_lint::{LateContext, LateLintPass, LintStore, impl_lint_pass};
 use rustc_middle::ty::{self, Upcast};
 use rustc_session::Session;
 use rustc_span::{ExpnKind, MacroKind, Symbol, sym};
