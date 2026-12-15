@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use dylint_internal::{
     clippy_utils::{Rev, Revs, clippy_repository},
-    env,
+    env, git_command,
     rustup::{parse_channel_as_nightly, parse_toolchain},
 };
 use git2::Oid;
@@ -10,7 +10,6 @@ use std::{
     fs::{OpenOptions, read_to_string, write},
     io::Write,
     path::PathBuf,
-    process::Command,
 };
 use syn::{Item, ItemMacro, Macro, parse_file};
 
@@ -84,7 +83,7 @@ fn clippy_utils_sym_rs(rev: Oid) -> Result<String> {
         bail!("Repository has no working directory");
     };
 
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command
         .current_dir(workdir)
         .args(["checkout", &rev.to_string()]);

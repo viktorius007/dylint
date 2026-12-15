@@ -129,7 +129,7 @@ use std::{
     fs::copy,
     io::BufRead,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, PoisonError},
 };
 
 pub mod ui;
@@ -383,7 +383,8 @@ fn copy_with_extension<P: AsRef<Path>, Q: AsRef<Path>>(
 static MUTEX: Mutex<()> = Mutex::new(());
 
 fn run_tests(driver: &Path, src_base: &Path, config: &ui::Config) {
-    let _lock = MUTEX.lock().unwrap();
+    // viktorius007: VarGuard restores `DYLINT_TOML` before unlocking, even on panic.
+    let _lock = MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
 
     // smoelius: There doesn't seem to be a way to set environment variables using `compiletest`'s
     // [`Config`](https://docs.rs/compiletest_rs/0.7.1/compiletest_rs/common/struct.Config.html)

@@ -204,10 +204,15 @@ impl<'tcx> LateLintPass<'tcx> for UnnecessaryConversionForTrait {
                         && let &[maybe_boxed_inner_arg] = inner_args.as_slice()
                         && let inner_arg = peel_boxes(cx, maybe_boxed_inner_arg)
                         && let inner_arg_ty = cx.typeck_results().expr_ty(inner_arg)
-                        && let adjustment_mutabilities = adjustment_mutabilities(cx, inner_arg)
+                        && let (adjustment_mutabilities, reborrow_target) =
+                            adjustment_mutabilities(cx, inner_arg, inner_arg_ty)
                         && let new_mutabilities = [adjustment_mutabilities, mutabilities].concat()
-                        && let (new_ty, new_refs_prefix) =
-                            build_ty_and_refs_prefix(cx, inner_arg_ty, &new_mutabilities)
+                        && let (new_ty, new_refs_prefix) = build_ty_and_refs_prefix(
+                            cx,
+                            inner_arg_ty,
+                            reborrow_target,
+                            &new_mutabilities,
+                        )
                         && inner_arg_implements_traits(
                             cx,
                             outer_callee_def_id,
@@ -248,6 +253,10 @@ impl<'tcx> LateLintPass<'tcx> for UnnecessaryConversionForTrait {
                         expr = inner_arg;
                         mutabilities = new_mutabilities;
                         refs_prefix = Some(new_refs_prefix);
+                        // viktorius007: Further stripping can only carry forward borrows.
+                        if reborrow_target.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     break;
@@ -565,10 +574,16 @@ fn peel_boxes<'tcx>(cx: &LateContext<'tcx>, mut expr: &'tcx Expr<'tcx>) -> &'tcx
     expr
 }
 
-fn adjustment_mutabilities<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) -> Vec<Mutability> {
-    cx.typeck_results()
-        .expr_adjustments(expr)
+fn adjustment_mutabilities<'tcx>(
+    cx: &LateContext<'tcx>,
+    expr: &Expr<'tcx>,
+    expr_ty: Ty<'tcx>,
+) -> (Vec<Mutability>, Option<Ty<'tcx>>) {
+    let adjustments = cx.typeck_results().expr_adjustments(expr);
+    let mut mutabilities = adjustments
         .iter()
+        // viktorius007: A receiver can be autodereferenced before Rust borrows it.
+        .skip_while(|adjustment| matches!(adjustment.kind, Adjust::Deref(_)))
         .map_while(|adjustment| {
             if let Adjustment {
                 kind: Adjust::Borrow(AutoBorrow::Ref(mutability)),
@@ -580,18 +595,51 @@ fn adjustment_mutabilities<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) -> V
                 None
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+
+    // viktorius007: Reborrow through a mutable reference without borrowing its binding.
+    let reborrow_target = if let Some(&mutability) = mutabilities.first()
+        && matches!(expr_ty.kind(), ty::Ref(_, _, Mutability::Mut))
+        && let [
+            Adjustment {
+                kind: Adjust::Deref(_),
+                target,
+            },
+            ..,
+        ] = adjustments
+    {
+        if mutability == Mutability::Mut
+            && matches!(
+                expr.kind,
+                ExprKind::AddrOf(BorrowKind::Ref, Mutability::Mut, _)
+            )
+        {
+            // viktorius007: An explicit `&mut` already creates the borrow.
+            mutabilities.remove(0);
+            None
+        } else {
+            Some(*target)
+        }
+    } else {
+        None
+    };
+
+    (mutabilities, reborrow_target)
 }
 
 fn build_ty_and_refs_prefix<'tcx>(
     cx: &LateContext<'tcx>,
     mut ty: Ty<'tcx>,
+    mut reborrow_target: Option<Ty<'tcx>>,
     mutabilities: &[Mutability],
 ) -> (Ty<'tcx>, String) {
     let mut refs_prefix = String::new();
     for &mutability in mutabilities {
         // smoelius: If the type is already copy, don't bother adding any more refs.
-        if is_copy(cx, ty) {
+        if let Some(target) = reborrow_target.take() {
+            ty = target;
+            refs_prefix.push('*');
+        } else if is_copy(cx, ty) {
             break;
         }
         ty = Ty::new_ref(cx.tcx, cx.tcx.lifetimes.re_erased, ty, mutability);
