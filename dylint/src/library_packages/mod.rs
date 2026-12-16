@@ -18,7 +18,9 @@ use std::{
 #[path = "cargo_cli/mod.rs"]
 mod impl_;
 
-use impl_::{GlobalContext, PackageId, SourceId, dependency_source_id_and_root, pkg_dir};
+use impl_::{
+    GlobalContext, PackageId, SourceId, dependency_source_id_and_root, pkg_dir, short_hash,
+};
 
 type Object = serde_json::Map<String, serde_json::Value>;
 
@@ -508,7 +510,7 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             .and_then(|home| cached_package_root(home, &package.root));
         let manifest = if let (Some(home), Some(cache_root)) = (&cargo_home, cache_root) {
             // Keep Cargo's configuration and toolchain discovery in the original working
-            // directory, even though its manifest and default lockfile live in a private copy.
+            // directory, even though its manifest and default lockfile live under the target.
             command.env(env::CARGO_HOME, home);
             let metadata = MetadataCommand::new()
                 .cargo_path("cargo")
@@ -537,6 +539,8 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
                 command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
             }
             let root = library_build_source(&cache_root, &package.target_directory)?;
+            let workspace = metadata.workspace_root.as_std_path();
+            seed_library_lockfile(workspace, &root.join(workspace.strip_prefix(&cache_root)?))?;
             let manifest = root
                 .join(package.root.strip_prefix(cache_root)?)
                 .join("Cargo.toml");
@@ -583,18 +587,21 @@ fn cached_package_root(cargo_home: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 fn library_build_source(source: &Path, target_directory: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(target_directory)?;
-    let target_directory = dunce::canonicalize(target_directory)?;
-    let destination = target_directory.join("source");
+    let libraries = target_directory
+        .parent()
+        .context("Library target directory has no parent")?;
+    fs::create_dir_all(libraries.join("sources"))?;
+    let libraries = dunce::canonicalize(libraries)?;
+    let sources = libraries.join("sources");
+    let destination = sources.join(short_hash(&source));
     if destination.is_dir() {
         return Ok(destination);
     }
 
-    // Keep the copied sources and Cargo.lock at stable paths for subsequent builds.
-    // A second process can build the same revision as soon as either copy is complete.
-    let staging = tempfile::tempdir_in(&target_directory)?;
-    copy_library_source(source, staging.path(), &target_directory)
-        .with_context(|| format!("Could not copy library sources from `{}`", source.display()))?;
+    // Stage links before publishing so both processes can use whichever tree is ready first.
+    let staging = tempfile::tempdir_in(sources)?;
+    link_library_sources(source, staging.path(), &libraries)
+        .with_context(|| format!("Could not link library sources from `{}`", source.display()))?;
     match fs::rename(staging.path(), &destination) {
         Ok(()) => {}
         Err(_) if destination.is_dir() => {}
@@ -610,44 +617,56 @@ fn library_build_source(source: &Path, target_directory: &Path) -> Result<PathBu
     Ok(destination)
 }
 
-fn copy_library_source(from: &Path, to: &Path, target: &Path) -> Result<()> {
+fn link_library_sources(from: &Path, to: &Path, libraries: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let from = entry.path();
-        if from == target {
+        if from == libraries || entry.file_name() == "Cargo.lock" {
             continue;
         }
         let to = to.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
             fs::create_dir(&to)?;
-            copy_library_source(&from, &to, target)?;
-        } else if entry.file_name() == "Cargo.lock" {
-            // Cargo must be able to update a read-only lockfile or one linked outside the copy.
-            match fs::read_to_string(&from) {
-                Ok(contents) => fs_extra::file::write_all(to, &contents)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && kind.is_symlink() => {
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else if kind.is_symlink() {
-            let link = fs::read_link(&from)?;
+            link_library_sources(&from, &to, libraries)?;
+        } else {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(link, to)?;
+            std::os::unix::fs::symlink(from, to)?;
             #[cfg(windows)]
             {
-                use std::os::windows::{fs, fs::FileTypeExt};
+                use std::os::windows::{fs as windows_fs, fs::FileTypeExt};
                 if kind.is_symlink_dir() {
-                    fs::symlink_dir(link, to)?;
+                    windows_fs::symlink_dir(from, to)?;
+                } else if kind.is_symlink() {
+                    windows_fs::symlink_file(from, to)?;
                 } else {
-                    fs::symlink_file(link, to)?;
+                    windows_fs::symlink_file(&from, &to).or_else(|_| fs::hard_link(from, to))?;
                 }
             }
-        } else {
-            fs::copy(from, to)?;
         }
     }
     Ok(())
+}
+
+fn seed_library_lockfile(workspace: &Path, linked_workspace: &Path) -> Result<()> {
+    let lockfile = linked_workspace.join("Cargo.lock");
+    if lockfile.is_file() {
+        return Ok(());
+    }
+    let contents = match fs::read_to_string(workspace.join("Cargo.lock")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+
+    // Cargo can update the private lockfile even when the original is read-only or a link.
+    let staging = tempfile::NamedTempFile::new_in(linked_workspace)?;
+    fs_extra::file::write_all(staging.path(), &contents)?;
+    match staging.persist_noclobber(&lockfile) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error.into()),
+    }
 }
 
 impl Package {

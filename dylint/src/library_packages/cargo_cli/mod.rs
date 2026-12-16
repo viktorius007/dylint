@@ -16,7 +16,8 @@ use tempfile::tempdir;
 use url::Url;
 
 mod util;
-use util::{CanonicalUrl, short_hash};
+use util::CanonicalUrl;
+pub(super) use util::short_hash;
 
 const PKG_DIR_SCHEMA_VERSION: u8 = 0;
 

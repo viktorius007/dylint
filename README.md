@@ -93,7 +93,7 @@ pattern = [
 ]
 ```
 
-The `git` field can be accompanied by a `branch`, `tag`, or `rev` option. Dylint reads cached sources during lookup and builds a private copy under the library’s target directory. Cargo keeps the generated lockfile with the copy and respects an explicitly configured lockfile path.
+The `git` field can be accompanied by a `branch`, `tag`, or `rev` option. Dylint builds cached libraries from a shared tree of source links under the target directory. Cargo keeps its default lockfile in that tree and respects an explicitly configured lockfile path.
 
 ```toml
 [workspace.metadata.dylint]

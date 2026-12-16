@@ -1,4 +1,7 @@
-use assert_cmd::cargo::cargo_bin_cmd;
+use assert_cmd::{
+    assert::OutputAssertExt,
+    cargo::{cargo_bin, cargo_bin_cmd},
+};
 use dylint_internal::{
     CommandExt, cargo, env, library_path_with_toolchain, library_plain_filename,
     packaging::isolate,
@@ -10,6 +13,7 @@ use std::{
     fs::{OpenOptions, create_dir_all, read, read_to_string, write},
     io::Write,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 use tempfile::{tempdir, tempdir_in};
 
@@ -620,6 +624,70 @@ fn git_library_build_units_follow_the_revision() {
 }
 
 #[test]
+fn git_library_builds_share_one_source_tree_per_checkout() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let repository = git2::Repository::init(root.join("lint")).unwrap();
+    let library = repository.workdir().unwrap();
+    write(
+        library.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"lint-first\", \"lint-second\"]\n",
+    )
+    .unwrap();
+    for member in ["lint-first", "lint-second"] {
+        let package = library.join(member);
+        create_dir_all(package.join("src")).unwrap();
+        write(package.join("src/lib.rs"), "").unwrap();
+        write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = {member:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n"),
+        )
+        .unwrap();
+    }
+    let revision = commit_all(&repository);
+    write_git_library_consumer(
+        root,
+        library,
+        &format!("rev = \"{revision}\", pattern = \"lint-*\""),
+    );
+    git_library_list_command(root).assert().success();
+
+    // Run both processes against the warm checkout and an empty library build cache.
+    let start = || {
+        git_library_list_command(root)
+            .args(["--all", "--lib-path", "missing-test-library"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = start();
+    let second = start();
+    for child in [first, second] {
+        child
+            .wait_with_output()
+            .unwrap()
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Could not find `--path missing-test-library`",
+            ));
+    }
+
+    let libraries = root.join("target/dylint/libraries");
+    let members: Vec<_> = std::fs::read_dir(libraries)
+        .unwrap()
+        .flat_map(|entry| std::fs::read_dir(entry.unwrap().path()).unwrap())
+        .map(|tree| tree.unwrap().path().join("lint-first/src/lib.rs"))
+        .filter(|member| member.is_file())
+        .collect();
+    assert_eq!(members.len(), 1, "{members:?}");
+    #[cfg(unix)]
+    assert!(members[0].is_symlink());
+    assert!(!git_library_checkout(root).join("Cargo.lock").exists());
+}
+
+#[test]
 fn git_library_builds_with_older_cargo_and_no_current_lockfile() {
     for lock in [None, Some("version = 4\n")] {
         let fixture = tempdir().unwrap();
@@ -816,11 +884,11 @@ fn git_library_uses_the_checkout_selected_before_a_ref_moves() {
     for (name, script) in [
         (
             "rustup",
-            "#!/bin/sh\nif [ \"$*\" = '+stable which cargo' ]; then\n  printf '%s\\n' \"$RULING_PROBE\"\nelse\n  PATH=\"$RULING_PATH\" exec rustup \"$@\"\nfi\n",
+            "#!/bin/sh\nif [ \"$*\" = '+stable which cargo' ]; then\n  printf '%s\\n' \"$TEST_PROBE\"\nelse\n  PATH=\"$TEST_PATH\" exec rustup \"$@\"\nfi\n",
         ),
         (
             "probe",
-            "#!/bin/sh\n\"$RULING_CARGO\" \"$@\"\nresult=$?\ngit --git-dir=\"$RULING_DB\" update-ref refs/remotes/origin/tags/selected \"$RULING_BRANCH\" || exit 127\nexit \"$result\"\n",
+            "#!/bin/sh\n\"$TEST_CARGO\" \"$@\"\nresult=$?\ngit --git-dir=\"$TEST_DB\" update-ref refs/remotes/origin/tags/selected \"$TEST_BRANCH\" || exit 127\nexit \"$result\"\n",
         ),
     ] {
         let path = shims.join(name);
@@ -833,11 +901,11 @@ fn git_library_uses_the_checkout_selected_before_a_ref_moves() {
             .unwrap();
     git_library_list_command(root)
         .env("PATH", paths)
-        .env("RULING_PATH", path)
-        .env("RULING_PROBE", shims.join("probe"))
-        .env("RULING_CARGO", cargo::stable_cargo_path())
-        .env("RULING_DB", &database)
-        .env("RULING_BRANCH", second.to_string())
+        .env("TEST_PATH", path)
+        .env("TEST_PROBE", shims.join("probe"))
+        .env("TEST_CARGO", cargo::stable_cargo_path())
+        .env("TEST_DB", &database)
+        .env("TEST_BRANCH", second.to_string())
         .assert()
         .success()
         .stdout(
@@ -899,8 +967,8 @@ fn git_library_checkout(root: &Path) -> PathBuf {
     panic!("Could not find cached lint checkout");
 }
 
-fn git_library_list_command(root: &Path) -> assert_cmd::Command {
-    let mut command = cargo_bin_cmd!("cargo-dylint");
+fn git_library_list_command(root: &Path) -> Command {
+    let mut command = Command::new(cargo_bin!("cargo-dylint"));
     command
         .current_dir(root.join("consumer"))
         .env("CARGO_HOME", root.join("cargo-home"))
@@ -912,7 +980,7 @@ fn git_library_list_command(root: &Path) -> assert_cmd::Command {
     command
 }
 
-fn assert_git_library_build(mut command: assert_cmd::Command) {
+fn assert_git_library_build(mut command: Command) {
     command
         .args(["--all", "--lib-path", "missing-test-library"])
         .assert()
