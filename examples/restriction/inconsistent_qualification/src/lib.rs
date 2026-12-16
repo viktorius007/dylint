@@ -262,7 +262,6 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 Some((_, _, None)) => None,
                 None => additional_import(cx, path, hir_id, span, source_module, import_span),
             };
-            let lint_node = cx.last_node_with_lint_attrs;
             if let Some((destination, edit, name, statement)) = import {
                 self.pending.push((
                     hir_id,
@@ -274,14 +273,13 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 ));
                 return;
             }
-            if shortening.is_none()
-                && !cx
-                    .tcx
-                    .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, lint_node)
-                    .is_expect()
-            {
+            let Some((edit_span, name, None)) = shortening else {
                 return;
-            }
+            };
+            let expected = cx
+                .tcx
+                .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, cx.last_node_with_lint_attrs)
+                .is_expect();
             span_lint_and_then(
                 cx,
                 INCONSISTENT_QUALIFICATION,
@@ -289,7 +287,7 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 "inconsistent qualification",
                 |diag| {
                     diag.span_note(note_span, note);
-                    if let Some((edit_span, name, _)) = shortening {
+                    if !expected {
                         diag.span_suggestion(
                             edit_span,
                             "use the name in scope",
@@ -357,26 +355,30 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
             .pending
             .chunk_by(|left, right| left.1[2] == right.1[2] && left.5 == right.5)
         {
-            let can_fix = |finding: &(HirId, [Span; 4], String, Ident, String, bool)| {
+            let has_edit = |finding: &(HirId, [Span; 4], String, Ident, String, bool)| {
                 let (hir_id, [_, _, destination, _], _, name, ref statement, _) = *finding;
                 let key = (cx.tcx.parent_module(hir_id), name.name);
-                let level = cx
-                    .tcx
-                    .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, hir_id);
-                !level.is_allow()
-                    && !level.is_expect()
-                    && !ambiguous.contains(&key)
+                !ambiguous.contains(&key)
                     && (!statement.is_empty() && !destination.is_empty()
                         || !self.used_names.contains(&key)
                             && !self.globbed_modules.contains(&key.0.to_def_id())
                             && !self.prelude_names.contains(&name.name))
+                    && (!statement.is_empty()
+                        || destination.is_empty()
+                        || cx.sess().source_map().span_to_snippet(destination).is_ok())
+            };
+            let show_edit = |hir_id| {
+                let level = cx
+                    .tcx
+                    .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, hir_id);
+                !level.is_allow() && !level.is_expect()
             };
             let edits = import_edits(
                 cx,
                 group[0].1[2],
                 group
                     .iter()
-                    .filter(|finding| can_fix(finding))
+                    .filter(|finding| has_edit(finding) && show_edit(finding.0))
                     .map(|(_, [_, _, _, edit], _, name, statement, _)| {
                         (*edit, *name, statement.as_str())
                     })
@@ -384,15 +386,10 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
             );
             for finding in group {
                 let (hir_id, [span, note_span, ..], note, _, _, machine_applicable) = finding;
-                let suggestion = edits.as_ref().filter(|_| can_fix(finding));
-                if suggestion.is_none()
-                    && !cx
-                        .tcx
-                        .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, *hir_id)
-                        .is_expect()
-                {
+                if !has_edit(finding) {
                     continue;
                 }
+                let suggestion = edits.as_ref().filter(|_| show_edit(*hir_id));
                 span_lint_hir_and_then(
                     cx,
                     INCONSISTENT_QUALIFICATION,

@@ -1,0 +1,16 @@
+warning: this lint expectation is unfulfilled
+  --> $DIR/expect_no_edit.rs:11:18
+   |
+LL |         #[expect(inconsistent_qualification)]
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unfulfilled_lint_expectations)]` on by default
+
+warning: this lint expectation is unfulfilled
+  --> $DIR/expect_no_edit.rs:21:18
+   |
+LL |         #[expect(inconsistent_qualification)]
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: 2 warnings emitted
+
