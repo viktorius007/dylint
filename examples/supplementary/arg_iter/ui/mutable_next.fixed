@@ -1,0 +1,11 @@
+// run-rustfix
+// rustfix-only-machine-applicable
+
+fn first_two(items: impl ::core::iter::IntoIterator<Item = u32>) -> (Option<u32>, Option<u32>) {
+    let mut items = items.into_iter();
+    (items.next(), items.next())
+}
+
+fn main() {
+    assert_eq!(first_two(std::iter::once(1).chain(std::iter::once(2))), (Some(1), Some(2)));
+}

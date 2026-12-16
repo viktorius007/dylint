@@ -1,0 +1,14 @@
+error: parameter type has `Iterator` bound
+  --> $DIR/opaque_lifetime.rs:4:21
+   |
+LL | fn print<'a>(items: impl Iterator<Item = &'a str>) {
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: requested on the command line with `-D arg-iter`
+help: consider using `IntoIterator` instead of `Iterator` for parameter `impl Iterator<Item = &'a str>`
+   |
+LL | fn print<'a>(items: impl ::core::iter::IntoIterator<Item = &'a str>) {
+   |                          ++++++++++++++++++
+
+error: aborting due to 1 previous error
+

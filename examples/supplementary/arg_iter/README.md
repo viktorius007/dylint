@@ -40,3 +40,11 @@ fn complex_bound<I: Iterator + Clone>(iter: I) { // Ok
     // ...
 }
 ```
+
+Each finding includes a machine-applicable suggestion. A loop or call that already accepts
+`IntoIterator` can consume the parameter directly. When the body uses iterator methods,
+the suggestion adds one conversion and moves a mutable binding to the resulting iterator
+when needed.
+
+The lint skips trait methods and other cases where it cannot verify the change, including
+type parameters shared between inputs and conversions that would change parameter drop order.

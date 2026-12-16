@@ -1,0 +1,15 @@
+error: parameter type has `Iterator` bound
+  --> $DIR/mutable_next.rs:4:25
+   |
+LL | fn first_two(mut items: impl Iterator<Item = u32>) -> (Option<u32>, Option<u32>) {
+   |                         ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: requested on the command line with `-D arg-iter`
+help: consider using `IntoIterator` instead of `Iterator` for parameter `impl Iterator<Item = u32>`
+   |
+LL ~ fn first_two(items: impl ::core::iter::IntoIterator<Item = u32>) -> (Option<u32>, Option<u32>) {
+LL +     let mut items = items.into_iter();
+   |
+
+error: aborting due to 1 previous error
+

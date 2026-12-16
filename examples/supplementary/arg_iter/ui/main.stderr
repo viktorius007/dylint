@@ -1,19 +1,25 @@
-warning: parameter type has `Iterator` bound
-  --> $DIR/main.rs:8:39
+error: parameter type has `Iterator` bound
+  --> $DIR/main.rs:10:39
    |
 LL | fn bad<I: Iterator<Item = u32>>(iter: I) {
    |                                       ^
    |
-   = help: consider using `IntoIterator` instead of `Iterator` for parameter `I`
-   = note: `#[warn(arg_iter)]` on by default
+   = note: requested on the command line with `-D arg-iter`
+help: consider using `IntoIterator` instead of `Iterator` for parameter `I`
+   |
+LL | fn bad<I: ::core::iter::IntoIterator<Item = u32>>(iter: I) {
+   |           ++++++++++++++++++
 
-warning: parameter type has `Iterator` bound
-  --> $DIR/main.rs:15:77
+error: parameter type has `Iterator` bound
+  --> $DIR/main.rs:16:77
    |
 LL | fn bad_with_type_parameter<T: std::fmt::Debug, I: Iterator<Item = T>>(iter: I) {
    |                                                                             ^
    |
-   = help: consider using `IntoIterator` instead of `Iterator` for parameter `I`
+help: consider using `IntoIterator` instead of `Iterator` for parameter `I`
+   |
+LL | fn bad_with_type_parameter<T: std::fmt::Debug, I: ::core::iter::IntoIterator<Item = T>>(iter: I) {
+   |                                                   ++++++++++++++++++
 
-warning: 2 warnings emitted
+error: aborting due to 2 previous errors
 
