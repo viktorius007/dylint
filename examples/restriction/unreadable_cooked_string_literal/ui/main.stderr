@@ -1,5 +1,5 @@
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:4:14
+  --> $DIR/main.rs:5:14
    |
 LL |     println!("fn main() {{/n    println!(/"Hello, world!/");/n}}");
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -13,7 +13,7 @@ LL ~ }}"#);
    |
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:6:13
+  --> $DIR/main.rs:7:13
    |
 LL |     let _ = "newline/n, quote /", and backslash /";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -25,56 +25,56 @@ LL ~ , quote ", and backslash /"#;
    |
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:8:13
+  --> $DIR/main.rs:9:13
    |
 LL |     let _ = "zero quote /" hashes";
    |             ^^^^^^^^^^^^^^^^^^^^^^ help: use: `r#"zero quote " hashes"#`
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:9:13
+  --> $DIR/main.rs:10:13
    |
 LL |     let _ = "one quote #/" hash to the left";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `r#"one quote #" hash to the left"#`
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:10:13
+  --> $DIR/main.rs:11:13
    |
 LL |     let _ = "one quote /"# hash to the right";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `r##"one quote "# hash to the right"##`
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:11:13
+  --> $DIR/main.rs:12:13
    |
 LL |     let _ = "two quote ##/" hashes to the left";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `r#"two quote ##" hashes to the left"#`
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:12:13
+  --> $DIR/main.rs:13:13
    |
 LL |     let _ = "two quote /"## hashes to the right";
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `r###"two quote "## hashes to the right"###`
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:27:21
+  --> $DIR/main.rs:28:21
    |
 LL |     let _ = format!("roots = ['inner']/n{settings}");
    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
 help: use
    |
-LL ~     let _ = format!(r"roots = ['inner']
+LL ~     let _ = format!("roots = ['inner']
 LL ~ {settings}");
    |
 
 warning: cooked string literal that would be more readable raw
-  --> $DIR/main.rs:28:32
+  --> $DIR/main.rs:29:32
    |
 LL |     let _ = matches!(settings, "first/nsecond");
    |                                ^^^^^^^^^^^^^^^
    |
 help: use
    |
-LL ~     let _ = matches!(settings, r"first
+LL ~     let _ = matches!(settings, "first
 LL ~ second");
    |
 

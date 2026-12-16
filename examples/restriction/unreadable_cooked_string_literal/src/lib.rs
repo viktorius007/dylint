@@ -5,7 +5,7 @@ extern crate rustc_ast;
 extern crate rustc_errors;
 extern crate rustc_span;
 
-use clippy_utils::{diagnostics::span_lint_and_sugg, source::snippet_opt};
+use clippy_utils::{diagnostics::span_lint_and_then, source::snippet_opt};
 use regex::Regex;
 use rustc_ast::{Expr, ExprKind, token::LitKind};
 use rustc_errors::Applicability;
@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 dylint_linting::declare_early_lint! {
     /// ### What it does
     ///
-    /// Checks for cooked string literals that would be more readable as raw string literals.
+    /// Checks for cooked string literals that would be more readable with fewer escapes.
     /// Specifically, the lint checks for a cooked string literal that:
     ///
     /// - contains '\n' or '\"' not at the beginning or end of the literal
@@ -26,7 +26,9 @@ dylint_linting::declare_early_lint! {
     ///
     /// ### Why is this bad?
     ///
-    /// Such literals are more readable as raw string literals.
+    /// Raw strings can make quotes and backslashes easier to read. A plain multiline string
+    /// suffices when only line breaks need unescaping. The lint omits the fix if no readable
+    /// spelling satisfies Clippy’s raw string lints.
     ///
     /// ### Example
     ///
@@ -86,17 +88,38 @@ fn check_literal(cx: &EarlyContext<'_>, span: Span) {
         && let s_unescaped = unescape(s, chars)
         && !ends_a_line_in_whitespace(&s_unescaped)
     {
-        let n_hashes = required_hashes(&s_unescaped);
-        span_lint_and_sugg(
+        span_lint_and_then(
             cx,
             UNREADABLE_COOKED_STRING_LITERAL,
             span,
-            r"cooked string literal that would be more readable raw",
-            r"use",
-            format!(r#"r{:#>n_hashes$}"{s_unescaped}"{:#>n_hashes$}"#, "", ""),
-            Applicability::MachineApplicable,
+            "cooked string literal that would be more readable raw",
+            |diag| {
+                if let Some(suggestion) = readable_literal(&s_unescaped) {
+                    diag.span_suggestion(span, "use", suggestion, Applicability::MachineApplicable);
+                }
+            },
         );
     }
+}
+
+fn readable_literal(value: &str) -> Option<String> {
+    if !value.contains(['\\', '"']) {
+        return Some(format!(r#""{value}""#));
+    }
+
+    if let Some(n_hashes) = required_hashes(value) {
+        return Some(format!(r#"r{:#>n_hashes$}"{value}"{:#>n_hashes$}"#, "", ""));
+    }
+
+    // A cooked spelling with escaped quotes only at the ends still clears the lint.
+    let inner = value.strip_prefix('"').unwrap_or(value);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    if inner.contains('"') {
+        return None;
+    }
+
+    let escaped = value.replace('\\', r"\\").replace('"', r#"\""#);
+    Some(format!(r#""{escaped}""#))
 }
 
 fn escaped_chars(s: &str) -> impl Iterator<Item = (usize, u8)> {
@@ -140,20 +163,20 @@ fn ends_a_line_in_whitespace(s_unescaped: &str) -> bool {
 
 static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r##""#*"##).unwrap());
 
-fn required_hashes(s_unescaped: &str) -> usize {
-    #[allow(clippy::len_zero)]
-    RE.captures_iter(s_unescaped)
-        .map(|caps| {
-            assert_eq!(1, caps.len());
-            let cap = &caps[0];
-            // smoelius: 1 for the quote. Note that the full length of the capture is returned,
-            // which is one more than the number of hashes. The maximum of all such values is the
-            // required hashes.
-            assert!(1 <= cap.len());
-            cap.len()
-        })
-        .max()
-        .unwrap_or_default()
+fn required_hashes(value: &str) -> Option<usize> {
+    let mut required = 0;
+    let mut clippy_required = 0;
+    let mut consumed = None;
+    for delimiter in RE.find_iter(value) {
+        // Each match includes the quote and the hashes it would need to escape.
+        required = required.max(delimiter.len());
+        // Clippy's hash scan consumes the byte that ends each run, even if it is another quote.
+        if consumed != Some(delimiter.start()) {
+            clippy_required = clippy_required.max(delimiter.len());
+            consumed = Some(delimiter.end());
+        }
+    }
+    (required <= usize::from(u8::MAX) && required == clippy_required).then_some(required)
 }
 
 #[test]

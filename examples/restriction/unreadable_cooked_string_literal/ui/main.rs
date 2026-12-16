@@ -1,4 +1,5 @@
 // run-rustfix
+// rustfix-only-machine-applicable
 
 fn main() {
     println!("fn main() {{\n    println!(\"Hello, world!\");\n}}");

@@ -2,7 +2,7 @@
 
 ### What it does
 
-Checks for cooked string literals that would be more readable as raw string literals.
+Checks for cooked string literals that would be more readable with fewer escapes.
 Specifically, the lint checks for a cooked string literal that:
 
 - contains '\n' or '\"' not at the beginning or end of the literal
@@ -12,7 +12,9 @@ Specifically, the lint checks for a cooked string literal that:
 
 ### Why is this bad?
 
-Such literals are more readable as raw string literals.
+Raw strings can make quotes and backslashes easier to read. A plain multiline string
+suffices when only line breaks need unescaping. The lint omits the fix if no readable
+spelling satisfies Clippy’s raw string lints.
 
 ### Example
 

@@ -1,0 +1,27 @@
+// run-rustfix
+// rustfix-only-machine-applicable
+
+fn main() {
+    let stderr = "err";
+    assert_eq!(
+        format!("dependency build failed:
+{stderr}"),
+        concat!("dependency build failed:", '\n', "err")
+    );
+    assert_eq!(
+        format!("cargo metadata failed:
+{stderr}"),
+        concat!("cargo metadata failed:", '\n', "err")
+    );
+    assert_eq!("a
+b ", concat!("a", '\n', "b "));
+    assert_eq!(
+        "https://example.com/a
+b",
+        concat!("https://example.com/a", '\n', "b")
+    );
+    assert_eq!("bad
+name", concat!("bad", '\n', "name"));
+    assert_eq!("bad
+token", concat!("bad", '\n', "token"));
+}

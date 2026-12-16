@@ -1,0 +1,75 @@
+warning: cooked string literal that would be more readable raw
+  --> $DIR/consumer.rs:7:17
+   |
+LL |         format!("dependency b$DIRld failed:/n{stderr}"),
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unreadable_cooked_string_literal)]` on by default
+help: use
+   |
+LL ~         format!("dependency b$DIRld failed:
+LL ~ {stderr}"),
+   |
+
+warning: cooked string literal that would be more readable raw
+  --> $DIR/consumer.rs:11:17
+   |
+LL |         format!("cargo metadata failed:/n{stderr}"),
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: use
+   |
+LL ~         format!("cargo metadata failed:
+LL ~ {stderr}"),
+   |
+
+warning: cooked string literal that would be more readable raw
+  --> $DIR/consumer.rs:14:16
+   |
+LL |     assert_eq!("a/nb ", concat!("a", '/n', "b "));
+   |                ^^^^^^^
+   |
+help: use
+   |
+LL ~     assert_eq!("a
+LL ~ b ", concat!("a", '/n', "b "));
+   |
+
+warning: cooked string literal that would be more readable raw
+  --> $DIR/consumer.rs:16:9
+   |
+LL |         "https://example.com/a/nb",
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: use
+   |
+LL ~         "https://example.com/a
+LL ~ b",
+   |
+
+warning: cooked string literal that would be more readable raw
+  --> $DIR/consumer.rs:19:16
+   |
+LL |     assert_eq!("bad/nname", concat!("bad", '/n', "name"));
+   |                ^^^^^^^^^^^
+   |
+help: use
+   |
+LL ~     assert_eq!("bad
+LL ~ name", concat!("bad", '/n', "name"));
+   |
+
+warning: cooked string literal that would be more readable raw
+  --> $DIR/consumer.rs:20:16
+   |
+LL |     assert_eq!("bad/ntoken", concat!("bad", '/n', "token"));
+   |                ^^^^^^^^^^^^
+   |
+help: use
+   |
+LL ~     assert_eq!("bad
+LL ~ token", concat!("bad", '/n', "token"));
+   |
+
+warning: 6 warnings emitted
+
