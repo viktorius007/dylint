@@ -619,6 +619,208 @@ fn git_library_build_units_follow_the_revision() {
     }
 }
 
+#[test]
+fn git_library_ruling_stable_lookup_accepts_a_nightly_manifest() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let repo = ruling_library(root, "nightly_lint", "", "");
+    let library = repo.workdir().unwrap();
+    let manifest = library.join("Cargo.toml");
+    write(
+        &manifest,
+        format!(
+            "cargo-features = [\"codegen-backend\"]\n{}",
+            read_to_string(&manifest).unwrap()
+        ),
+    )
+    .unwrap();
+    write(
+        library.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"nightly-2026-12-10\"\n",
+    )
+    .unwrap();
+    let revision = commit_all(&repo);
+    ruling_consumer(root, library, &format!("rev = \"{revision}\""));
+    for _ in 0..2 {
+        ruling_command(root)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nightly_lint"));
+    }
+}
+
+#[test]
+fn git_library_ruling_ignores_a_lookalike_checkout() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let repo = ruling_library(root, "actual_lint", "", "");
+    let revision = commit_all(&repo);
+    ruling_consumer(
+        root,
+        repo.workdir().unwrap(),
+        &format!("rev = \"{revision}\""),
+    );
+    ruling_command(root).assert().success();
+    let checkout = ruling_checkout(root);
+    let lookalike = checkout.with_file_name(&revision.to_string()[..3]);
+    let moved = root.join("original-checkout");
+    std::fs::rename(&checkout, &moved).unwrap();
+    create_dir_all(&lookalike).unwrap();
+    copy_dir(&moved, &lookalike).unwrap();
+    std::fs::rename(moved, checkout).unwrap();
+    let manifest = lookalike.join("Cargo.toml");
+    write(
+        &manifest,
+        read_to_string(&manifest)
+            .unwrap()
+            .replace("actual_lint", "stale_lint"),
+    )
+    .unwrap();
+    ruling_command(root).assert().success().stdout(
+        predicate::str::contains("actual_lint").and(predicate::str::contains("stale_lint").not()),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_library_ruling_uses_the_checkout_selected_before_a_ref_moves() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let repo = ruling_library(root, "tag_lint", "", "");
+    let library = repo.workdir().unwrap();
+    let first = commit_all(&repo);
+    repo.tag_lightweight("selected", &repo.find_object(first, None).unwrap(), false)
+        .unwrap();
+    let manifest = library.join("Cargo.toml");
+    write(
+        &manifest,
+        read_to_string(&manifest)
+            .unwrap()
+            .replace("tag_lint", "branch_lint"),
+    )
+    .unwrap();
+    let second = commit_all(&repo);
+    repo.branch("tags/selected", &repo.find_commit(second).unwrap(), false)
+        .unwrap();
+
+    ruling_consumer(root, library, "branch = \"tags/selected\"");
+    ruling_command(root)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("branch_lint"));
+    let db = ruling_checkout(root)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    let database = root.join("cargo-home/git/db").join(db);
+    ruling_consumer(root, library, "tag = \"selected\"");
+
+    // Move the ref after Cargo has selected a checkout and before Dylint sees the result.
+    let shims = root.join("shims");
+    create_dir_all(&shims).unwrap();
+    for (name, script) in [
+        (
+            "rustup",
+            "#!/bin/sh\nif [ \"$*\" = '+stable which cargo' ]; then\n  printf '%s\\n' \"$RULING_PROBE\"\nelse\n  PATH=\"$RULING_PATH\" exec rustup \"$@\"\nfi\n",
+        ),
+        (
+            "probe",
+            "#!/bin/sh\n\"$RULING_CARGO\" \"$@\"\nresult=$?\ngit --git-dir=\"$RULING_DB\" update-ref refs/remotes/origin/tags/selected \"$RULING_BRANCH\" || exit 127\nexit \"$result\"\n",
+        ),
+    ] {
+        let path = shims.join(name);
+        write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    let paths =
+        std::env::join_paths(std::iter::once(shims.clone()).chain(std::env::split_paths(&path)))
+            .unwrap();
+    ruling_command(root)
+        .env("PATH", paths)
+        .env("RULING_PATH", path)
+        .env("RULING_PROBE", shims.join("probe"))
+        .env("RULING_CARGO", cargo::stable_cargo_path())
+        .env("RULING_DB", &database)
+        .env("RULING_BRANCH", second.to_string())
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("tag_lint").and(predicate::str::contains("branch_lint").not()),
+        );
+    let db = git2::Repository::open_bare(database).unwrap();
+    assert_eq!(
+        db.refname_to_id("refs/remotes/origin/tags/selected")
+            .unwrap(),
+        second
+    );
+}
+
+fn ruling_library(root: &Path, name: &str, extra: &str, source: &str) -> git2::Repository {
+    let repo = git2::Repository::init(root.join("lint")).unwrap();
+    let library = repo.workdir().unwrap();
+    create_dir_all(library.join("src")).unwrap();
+    write(library.join("src/lib.rs"), source).unwrap();
+    write(
+        library.join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n{extra}\n"),
+    )
+    .unwrap();
+    repo
+}
+
+fn ruling_consumer(root: &Path, library: &Path, selector: &str) {
+    let consumer = root.join("consumer");
+    create_dir_all(consumer.join("src")).unwrap();
+    write(consumer.join("src/lib.rs"), "").unwrap();
+    let url = url::Url::from_directory_path(library).unwrap();
+    write(
+        consumer.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace.metadata.dylint]\nlibraries = [{{ git = {:?}, {selector} }}]\n",
+            url.as_str(),
+        ),
+    )
+    .unwrap();
+}
+
+fn ruling_checkout(root: &Path) -> PathBuf {
+    let home = root.join("cargo-home/git/checkouts");
+    for repository in std::fs::read_dir(home).unwrap() {
+        let repository = repository.unwrap();
+        if repository
+            .file_name()
+            .to_string_lossy()
+            .starts_with("lint-")
+        {
+            return std::fs::read_dir(repository.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+        }
+    }
+    panic!("Could not find cached lint checkout");
+}
+
+fn ruling_command(root: &Path) -> assert_cmd::Command {
+    let mut command = cargo_bin_cmd!("cargo-dylint");
+    command
+        .current_dir(root.join("consumer"))
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env(env::CARGO_TARGET_DIR, root.join("target"))
+        .env_remove(env::CARGO_BUILD_BUILD_DIR)
+        .env_remove(env::CARGO_RESOLVER_LOCKFILE_PATH)
+        .env_remove(env::DYLINT_LIBRARIES_DIR)
+        .args(["dylint", "list"]);
+    command
+}
+
 fn commit_all(repository: &git2::Repository) -> git2::Oid {
     let signature = git2::Signature::now("Test", "test@example.com").unwrap();
     let mut index = repository.index().unwrap();

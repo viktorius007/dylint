@@ -1,6 +1,5 @@
-//! Uses Cargo to fetch Git dependencies, then reads its Git database to locate the
-//! selected checkout. Cargo loads the Git source before it looks for the
-//! probe's randomly named dependency.
+//! Uses Cargo to fetch Git dependencies and report the checkout it selected.
+//! Cargo loads the Git source before looking for the probe’s randomly named dependency.
 
 use crate::opts;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -10,7 +9,7 @@ use dylint_internal::{CommandExt, cargo, env, home::cargo_home};
 use semver::Version;
 use serde::Serialize;
 use std::{
-    fs::{create_dir, read_dir, write},
+    fs::{create_dir, write},
     path::{Path, PathBuf},
 };
 use tempfile::tempdir;
@@ -153,39 +152,26 @@ fn git_dependency_root(url: &str, details: &TomlDetailedDependency) -> Result<Pa
     create_dummy_package(package.path(), &dependency, details)?;
     let output = cargo_fetch(package.path())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    ensure!(
-        output.status.success()
-            || stderr.contains(&format!("no matching package named `{dependency}` found")),
-        "Fetching Git source failed:\n{stderr}"
-    );
-
     let cargo_home = cargo_home().context("Could not determine `CARGO_HOME`")?;
-    let ident = ident(url)?;
-    let database = git2::Repository::open_bare(cargo_home.join("git/db").join(&ident))?;
-    // Cargo stores named branches, tags and the default branch as remote refs.
-    let reference = if let Some(branch) = &details.branch {
-        format!("refs/remotes/origin/{branch}")
-    } else if let Some(tag) = &details.tag {
-        format!("refs/remotes/origin/tags/{tag}")
-    } else if let Some(revision) = &details.rev {
-        revision.clone()
-    } else {
-        "refs/remotes/origin/HEAD".to_owned()
-    };
-    let revision = database.revparse_single(&reference)?.peel_to_commit()?.id();
-    let hex = revision.to_string();
-    let checkouts = cargo_home.join("git/checkouts").join(ident);
-    for entry in read_dir(&checkouts)? {
-        let entry = entry?;
-        let path = entry.path();
-        if hex.starts_with(&*entry.file_name().to_string_lossy())
-            && path.join(".cargo-ok").is_file()
-            && git2::Repository::open(&path)?.head()?.target() == Some(revision)
-        {
-            return Ok(path);
-        }
-    }
-    bail!("Could not find Cargo's checkout of `{url}` at {revision}")
+    let checkouts = dunce::canonicalize(cargo_home.join("git/checkouts").join(ident(url)?));
+    // Cargo logs the path it chose before reading the manifest. Afterwards a concurrent
+    // fetch can move the cached ref, and stable Cargo may reject a nightly-only manifest.
+    let mut paths = stderr
+        .lines()
+        .filter_map(|line| line.split_once("cargo::sources::path: looking for root package: "))
+        .filter_map(|(_, entry)| entry.rsplit_once(", source_id="))
+        .map(|(path, _)| PathBuf::from(path))
+        .filter(|path| {
+            checkouts.as_ref().is_ok_and(|checkouts| {
+                dunce::canonicalize(path).is_ok_and(|path| path.parent() == Some(checkouts))
+            })
+        });
+    let path = paths.next();
+    ensure!(
+        paths.all(|other| Some(other) == path),
+        "Cargo reported multiple checkouts for `{url}`:\n{stderr}"
+    );
+    path.with_context(|| format!("Cargo did not report a checkout for `{url}`:\n{stderr}"))
 }
 
 fn create_dummy_package(
@@ -253,6 +239,8 @@ fn cargo_fetch(path: &Path) -> Result<std::process::Output> {
         .stable(true)
         .build()
         .env(env::CARGO_RESOLVER_LOCKFILE_PATH, path.join("Cargo.lock"))
+        .env("CARGO_LOG", "cargo::sources::path=trace")
+        .env("CARGO_TERM_COLOR", "never")
         .args([
             "--manifest-path",
             &path.join("Cargo.toml").to_string_lossy(),
