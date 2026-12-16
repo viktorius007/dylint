@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 #![warn(unused_extern_crates)]
 
+extern crate rustc_attr_ir;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_lexer;
@@ -16,9 +17,10 @@ use daggy::{
         visit::{EdgeFiltered, EdgeRef},
     },
 };
+use rustc_attr_ir::find_attr;
 use rustc_errors::Applicability;
 use rustc_hir::{
-    BodyId, Expr, ExprKind, ImplItemKind, ItemKind, Mod,
+    BodyId, Expr, ExprKind, ImplItemKind, ItemKind, Mod, Node,
     def::DefKind,
     def_id::{CRATE_MOD_ID, DefId, LocalDefId, LocalModId},
     intravisit::{self, Visitor},
@@ -27,7 +29,7 @@ use rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_span::{
     BytePos, FileName, SourceFile, Span,
-    hygiene::{ExpnKind, MacroKind},
+    hygiene::{ExpnData, ExpnId, ExpnKind, MacroKind},
 };
 use serde::Deserialize;
 use std::{
@@ -287,16 +289,11 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
                 }) {
                     return None;
                 }
-                let peers = match violation.move_kind {
-                    MoveKind::FunctionWithinImpl => &constraints.functions,
-                    MoveKind::FunctionInModule | MoveKind::ImplBlock => &constraints.unit_spans,
-                };
                 self.move_item(
                     cx,
                     violation.span_second_item,
                     violation.span_first_item,
                     &constraints.macro_definitions,
-                    peers,
                 )
             })
             .collect();
@@ -476,6 +473,11 @@ impl NonTopologicallySortedFunctions {
 
         for item_id in module.item_ids {
             let item = cx.tcx.hir_item(*item_id);
+            if find_attr!(cx.tcx, item.hir_id(), MacroUse { .. })
+                || matches!(item.kind, ItemKind::Macro(_, definition, _) if definition.macro_rules)
+            {
+                macro_definitions.push(Self::written_callsite(item.span));
+            }
             match item.kind {
                 ItemKind::Fn { .. } => add_function(
                     item.owner_id.def_id,
@@ -495,9 +497,6 @@ impl NonTopologicallySortedFunctions {
                             );
                         }
                     }
-                }
-                ItemKind::Macro(_, definition, _) if definition.macro_rules => {
-                    macro_definitions.push(item.span.source_callsite());
                 }
                 _ => {}
             }
@@ -523,7 +522,7 @@ impl NonTopologicallySortedFunctions {
     }
 
     fn source_range(&self, cx: &LateContext<'_>, span: Span) -> (BytePos, BytePos) {
-        let site = span.source_callsite();
+        let site = Self::written_callsite(span);
         let file = cx.sess().source_map().lookup_source_file(site.lo());
         if let Some(&start) = self.shared_file_starts.get(&file.start_pos) {
             (
@@ -582,7 +581,7 @@ impl NonTopologicallySortedFunctions {
                 }
                 // Expanded definitions can have spans in the macro's source file. Compare their
                 // invocation locations, while retaining the original spans for diagnostics.
-                if span_a.source_callsite().lo() >= span_b.source_callsite().hi() {
+                if Self::written_callsite(span_a).lo() >= Self::written_callsite(span_b).hi() {
                     let name_a = cx.tcx.def_path_str(a.to_def_id());
                     let name_b = cx.tcx.def_path_str(b.to_def_id());
                     let (id_first_item, id_second_item) = if within_unit {
@@ -646,37 +645,58 @@ impl NonTopologicallySortedFunctions {
             .then(a.path_second_item.cmp(&b.path_second_item))
             // For each group, sort required predecessors in reverse source order.
             .then(
-                b.span_first_item
-                    .source_callsite()
+                Self::written_callsite(b.span_first_item)
                     .lo()
-                    .cmp(&a.span_first_item.source_callsite().lo()),
+                    .cmp(&Self::written_callsite(a.span_first_item).lo()),
             )
             .then(a.name_first_fn.cmp(&b.name_first_fn))
     }
 
-    fn insertion_anchor(after: Span, peers: &HashMap<LocalDefId, Span>) -> Option<Span> {
-        if !after.from_expansion() {
-            return Some(after);
+    fn outer_expansion(span: Span) -> ExpnData {
+        // A nested invocation can retain a root-context call site when it is
+        // supplied as a macro argument. Follow the expansion ancestry too.
+        let mut expansion = span.ctxt().outer_expn_data();
+        loop {
+            if expansion.parent != ExpnId::root() {
+                expansion = expansion.parent.expn_data();
+            } else if expansion.call_site.from_expansion() {
+                expansion = expansion.call_site.ctxt().outer_expn_data();
+            } else {
+                return expansion;
+            }
+        }
+    }
+
+    fn written_callsite(span: Span) -> Span {
+        if span.from_expansion() {
+            Self::outer_expansion(span).call_site
+        } else {
+            span
+        }
+    }
+
+    fn written_item(cx: &LateContext<'_>, span: Span, moving: bool) -> Option<Span> {
+        if !span.from_expansion() {
+            return Some(span);
         }
 
-        let mut expanded = after;
-        let call_site = loop {
-            let expansion = expanded.ctxt().outer_expn_data();
-            if !expansion.call_site.from_expansion() {
-                if !matches!(expansion.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
-                    return None;
-                }
-                break expansion.call_site;
+        let expansion = Self::outer_expansion(span);
+        if !matches!(expansion.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
+            return None;
+        }
+        if moving {
+            // Moving the invocation can change what it expands to. Limit
+            // moves to local declarative macros whose bindings we can check.
+            let Node::Item(definition) = cx.tcx.hir_get_if_local(expansion.macro_def_id?)? else {
+                return None;
+            };
+            if !matches!(definition.kind, ItemKind::Macro(..))
+                || find_attr!(cx.tcx, definition.hir_id(), RustcBuiltinMacro { .. })
+            {
+                return None;
             }
-            expanded = expansion.call_site;
-        };
-        // An item can follow the entire invocation. It cannot be inserted between the
-        // generated peers if the invocation emits multiple units at this scope.
-        let mut generated = peers
-            .values()
-            .map(|span| span.source_callsite())
-            .filter(|span| span.lo() < call_site.hi() && call_site.lo() < span.hi());
-        generated.nth(1).is_none().then_some(call_site)
+        }
+        Some(expansion.call_site)
     }
 
     fn move_item(
@@ -685,13 +705,11 @@ impl NonTopologicallySortedFunctions {
         item: Span,
         after: Span,
         macro_definitions: &[Span],
-        peers: &HashMap<LocalDefId, Span>,
     ) -> Option<(Span, Span, String)> {
-        if item.from_expansion() {
-            return None;
-        }
+        let moves_macro = item.from_expansion();
         let follows_macro = after.from_expansion();
-        let after = Self::insertion_anchor(after, peers)?;
+        let item = Self::written_item(cx, item, true)?;
+        let after = Self::written_item(cx, after, false)?;
         if item.ctxt() != after.ctxt()
             || self
                 .shared_item_spans
@@ -709,29 +727,9 @@ impl NonTopologicallySortedFunctions {
         let offset = |pos: BytePos| (pos - file.start_pos).0 as usize;
         let lo = Self::leading_trivia(source, offset(item.lo()))?;
         let start = Self::line_start(source, lo).unwrap_or(lo);
-        let end = Self::line_end(source, offset(item.hi()))?;
-        let mut anchor_end = offset(after.hi());
-        if follows_macro {
-            // An expansion call site excludes the item's semicolon. Comments may
-            // separate the closing delimiter from that semicolon.
-            let mut trivia = 0;
-            for token in tokenize(source.get(anchor_end..)?, FrontmatterAllowed::No) {
-                match token.kind {
-                    TokenKind::Whitespace
-                    | TokenKind::LineComment { doc_style: None }
-                    | TokenKind::BlockComment {
-                        doc_style: None, ..
-                    } => {
-                        trivia += token.len as usize;
-                    }
-                    TokenKind::Semi => {
-                        anchor_end += trivia + token.len as usize;
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
+        let item_end = Self::item_end(source, offset(item.hi()), moves_macro)?;
+        let end = Self::line_end(source, item_end)?;
+        let anchor_end = Self::item_end(source, offset(after.hi()), follows_macro)?;
         let destination = Self::line_end(source, anchor_end)?;
         if end > offset(after.lo())
             || end >= destination
@@ -806,6 +804,30 @@ impl NonTopologicallySortedFunctions {
             text.insert(change.pos.0 as usize - 1 - range.start, '\r');
         }
         text
+    }
+
+    fn item_end(source: &str, mut end: usize, is_macro: bool) -> Option<usize> {
+        if is_macro {
+            // A call site excludes any terminating semicolon and its leading trivia.
+            let mut trivia = 0;
+            for token in tokenize(source.get(end..)?, FrontmatterAllowed::No) {
+                match token.kind {
+                    TokenKind::Whitespace
+                    | TokenKind::LineComment { doc_style: None }
+                    | TokenKind::BlockComment {
+                        doc_style: None, ..
+                    } => {
+                        trivia += token.len as usize;
+                    }
+                    TokenKind::Semi => {
+                        end += trivia + token.len as usize;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Some(end)
     }
 
     fn tokens(source: &str) -> Vec<(TokenKind, Range<usize>)> {

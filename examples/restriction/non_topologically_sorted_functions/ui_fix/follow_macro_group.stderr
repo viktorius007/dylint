@@ -1,0 +1,26 @@
+error: function definitions are not topologically sorted
+  --> $DIR/follow_macro_group.rs:24:1
+   |
+LL | macro_rules! callers {
+...
+LL | fn callee() {}
+   | ^^^^^^^^^^^^^^ function `callee` should be defined after `first`
+   |
+   = help: move callee's definition to later in the module
+note: `callee` is called from `first` here
+  --> $DIR/follow_macro_group.rs:8:13
+   |
+LL |             callee();
+   |             ^^^^^^^^
+...
+LL | items!(callers!();) /* stays with the invocation */;
+   |        ---------- in this macro invocation
+   = note: requested on the command line with `-D non-topologically-sorted-functions`
+help: move the item after its predecessor
+   |
+LL ~ items!(callers!();) /* stays with the invocation */;
+LL + fn callee() {}
+   |
+
+error: aborting due to 1 previous error
+
