@@ -429,6 +429,71 @@ fn libraries_dir_separates_git_revisions_inner(copy_with_dylint_link: bool) {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn git_library_lookup_accepts_a_read_only_checkout() {
+    use std::fs::{metadata, read_dir, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let repository = git2::Repository::init(root.join("library")).unwrap();
+    let library = repository.workdir().unwrap();
+    create_dir_all(library.join("src")).unwrap();
+    write(library.join("src/lib.rs"), "").unwrap();
+    write(
+        library.join("Cargo.toml"),
+        "[package]\nname = \"read_only_lint\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    let revision = commit_all(&repository);
+    let url = url::Url::from_directory_path(library).unwrap();
+
+    let consumer = root.join("consumer");
+    create_dir_all(consumer.join("src")).unwrap();
+    write(consumer.join("src/lib.rs"), "").unwrap();
+    write(
+        consumer.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [workspace.metadata.dylint]\nlibraries = [{{ git = {url:?}, rev = \"{revision}\" }}]\n",
+            url = url.as_str(),
+        ),
+    )
+    .unwrap();
+
+    let cargo_home = root.join("cargo-home");
+    let list = || {
+        let mut command = cargo_bin_cmd!("cargo-dylint");
+        command
+            .current_dir(&consumer)
+            .env("CARGO_HOME", &cargo_home)
+            .env(env::CARGO_TARGET_DIR, root.join("target"))
+            .args(["dylint", "list"]);
+        command
+    };
+    list()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("read_only_lint"));
+
+    let mut repositories = read_dir(cargo_home.join("git/checkouts")).unwrap();
+    let cached_repository = repositories.next().unwrap().unwrap().path();
+    assert!(repositories.next().is_none());
+    let mut revisions = read_dir(cached_repository).unwrap();
+    let checkout = revisions.next().unwrap().unwrap().path();
+    assert!(revisions.next().is_none());
+
+    let original = metadata(&checkout).unwrap().permissions();
+    set_permissions(&checkout, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = list().output();
+    set_permissions(&checkout, original).unwrap();
+
+    assert_cmd::assert::OutputAssertExt::assert(result.unwrap())
+        .success()
+        .stdout(predicate::str::contains("read_only_lint"));
+}
+
 #[test]
 fn git_library_build_units_follow_the_revision() {
     let fixture = tempdir().unwrap();
