@@ -429,6 +429,101 @@ fn libraries_dir_separates_git_revisions_inner(copy_with_dylint_link: bool) {
     }
 }
 
+#[test]
+fn git_library_build_units_follow_the_revision() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let repository = git2::Repository::init(root.join("library")).unwrap();
+    let library = repository.workdir().unwrap();
+    let url = url::Url::from_directory_path(library).unwrap();
+    let consumer = root.join("consumer");
+    let manifest = consumer.join("Cargo.toml");
+
+    for (package, name, extra) in [
+        (consumer.as_path(), "consumer", "[workspace]"),
+        (
+            library,
+            "revision_lint",
+            concat!(
+                "[workspace]\n",
+                "[lib]\ncrate-type = [\"cdylib\"]\n",
+                "[dependencies]\nrevision_facts = { path = \"facts\" }",
+            ),
+        ),
+        (library.join("facts").as_path(), "revision_facts", ""),
+    ] {
+        create_dir_all(package.join("src")).unwrap();
+        write(
+            package.join("Cargo.toml"),
+            format!(
+                "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}\n"
+            ),
+        )
+        .unwrap();
+    }
+    write(consumer.join("src/lib.rs"), "").unwrap();
+    let consumer_manifest = read_to_string(&manifest).unwrap();
+
+    let select = |revision| {
+        write(
+            &manifest,
+            format!(
+                "{consumer_manifest}\n[workspace.metadata.dylint]\nlibraries = [{{ git = {url:?}, rev = \"{revision}\" }}]\n",
+                url = url.as_str(),
+            ),
+        )
+        .unwrap();
+    };
+    let command = || {
+        let mut command = cargo_bin_cmd!("cargo-dylint");
+        command
+            .current_dir(&consumer)
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env(env::CARGO_TARGET_DIR, root.join("target"))
+            .env(env::CARGO_BUILD_BUILD_DIR, root.join("build"))
+            .env_remove(env::DYLINT_LIBRARIES_DIR)
+            .args(["dylint", "list"]);
+        command
+    };
+
+    let lint_manifest = library.join("Cargo.toml");
+    let lint_contents = read_to_string(&lint_manifest).unwrap();
+    let revisions = [("first", "0.1.0"), ("second", "0.1.1")].map(|(function, version)| {
+        write(&lint_manifest, lint_contents.replace("0.1.0", version)).unwrap();
+        write(
+            library.join("facts/src/lib.rs"),
+            format!("pub fn {function}() {{}}"),
+        )
+        .unwrap();
+        write(
+            library.join("src/lib.rs"),
+            format!("pub fn check() {{ revision_facts::{function}(); }}"),
+        )
+        .unwrap();
+        let revision = commit_all(&repository);
+        select(revision);
+        // Resolve both checkouts before compiling so the second checkout's sources
+        // are older than the first build's dep-info.
+        command().assert().success();
+        revision
+    });
+
+    let expected_diagnostics = [
+        "Could not find `--path missing-test-library`",
+        "error[E0425]: cannot find function `second` in crate `revision_facts`",
+    ];
+    for (revision, diagnostic) in revisions.into_iter().zip(expected_diagnostics) {
+        select(revision);
+        // A missing explicit library stops resolution after the Git build. The
+        // fixture needs neither a compiler driver nor registry dependencies.
+        command()
+            .args(["--all", "--lib-path", "missing-test-library"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(diagnostic));
+    }
+}
+
 fn commit_all(repository: &git2::Repository) -> git2::Oid {
     let signature = git2::Signature::now("Test", "test@example.com").unwrap();
     let mut index = repository.index().unwrap();
