@@ -1,6 +1,4 @@
-// The caller-callee constraints are encountered as `first < second`, `second < third`, and
-// `third < first`. The last constraint must be discarded because the three constraints together
-// are unsatisfiable.
+// Each function in the ring reaches the others. No pair in the ring requires an order.
 
 fn main() {
     first();

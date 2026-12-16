@@ -1,0 +1,25 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/beside_group_second.rs:16:1
+   |
+LL | fn leaf() {}
+   | ^^^^^^^^^^^^ function `leaf` should be defined after `middle`
+   |
+   = help: move leaf's definition to later in the module
+note: `leaf` is called from `middle` here
+  --> $DIR/beside_group_second.rs:23:5
+   |
+LL |     leaf();
+   |     ^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | fn main() {
+LL |     middle();
+...
+LL |     leaf();
+LL ~ }
+LL + fn leaf() {}
+   |
+
+warning: 1 warning emitted
+

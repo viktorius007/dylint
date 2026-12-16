@@ -1,0 +1,52 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/overlap.rs:8:1
+   |
+LL | / impl S {
+LL | |     // This comment belongs to the callee.
+LL | |     /// Documentation for the callee.
+LL | |     #[inline] // Applies to the callee.
+...  |
+LL | | }
+   | |_^ function `S::caller` should be defined after `main`
+   |
+   = help: move the impl block containing `S::caller` to later in the module
+note: `S::caller` is called from `main` here
+  --> $DIR/overlap.rs:20:5
+   |
+LL |     S::caller();
+   |     ^^^^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | fn main() {
+LL |     S::caller();
+LL ~ }
+LL + // This comment belongs to the impl.
+LL + /// Documentation for the impl.
+LL + impl S {
+LL +     // This comment belongs to the callee.
+LL +     /// Documentation for the callee.
+LL +     #[inline] // Applies to the callee.
+LL +     fn callee() {}
+LL + 
+LL +     fn caller() {
+LL +         Self::callee();
+LL +     }
+LL + }
+   |
+
+warning: function definitions are not topologically sorted
+  --> $DIR/overlap.rs:12:5
+   |
+LL |     fn callee() {}
+   |     ^^^^^^^^^^^^^^ function `S::callee` should be defined after `S::caller`
+   |
+   = help: move S::callee's definition to later in the impl block
+note: `S::callee` is called from `S::caller` here
+  --> $DIR/overlap.rs:15:9
+   |
+LL |         Self::callee();
+   |         ^^^^^^^^^^^^^^
+
+warning: 2 warnings emitted
+

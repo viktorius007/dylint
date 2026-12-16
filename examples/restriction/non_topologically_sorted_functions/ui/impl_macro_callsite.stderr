@@ -7,6 +7,7 @@ LL | fn advance_chars() {}
    | ^^^^^^^^^^^^^^^^^^^^^ function `advance_chars` should be defined after `Calculator::offset_from_line_column`
    |
    = help: move advance_chars's definition to later in the module
+   = help: move this item by hand
 note: `advance_chars` is called from `Calculator::offset_from_line_column` here
   --> $DIR/impl_macro_callsite.rs:5:17
    |

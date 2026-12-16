@@ -1,0 +1,19 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/location_macro.rs:4:1
+   |
+LL | / fn answer() -> u32 {
+LL | |     line!()
+LL | | }
+   | |_^ function `answer` should be defined after `main`
+   |
+   = help: move answer's definition to later in the module
+   = help: move this item by hand
+note: `answer` is called from `main` here
+  --> $DIR/location_macro.rs:9:13
+   |
+LL |     let _ = answer();
+   |             ^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+
+warning: 1 warning emitted
+

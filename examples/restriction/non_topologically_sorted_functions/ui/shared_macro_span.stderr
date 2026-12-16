@@ -10,6 +10,7 @@ LL | define_function!(first);
    | ----------------------- in this macro invocation
    |
    = help: move first's definition to later in the module
+   = help: move this item by hand
 note: `first` is called from `latest_predecessor` here
   --> $DIR/shared_macro_span.rs:19:5
    |
@@ -29,6 +30,7 @@ LL | define_function!(second);
    | ------------------------ in this macro invocation
    |
    = help: move second's definition to later in the module
+   = help: move this item by hand
 note: `second` is called from `latest_predecessor` here
   --> $DIR/shared_macro_span.rs:20:5
    |

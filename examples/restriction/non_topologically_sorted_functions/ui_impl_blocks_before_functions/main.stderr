@@ -13,6 +13,17 @@ note: `Counter::clamp` is called from `Counter::get` here
 LL |         self.clamp()
    |         ^^^^^^^^^^^^
    = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL |     fn get(&self) -> u32 {
+LL |         self.clamp()
+LL |     }
+LL + 
+LL +     // `get` calls `clamp`, so `clamp` must still follow `get` within the block.
+LL +     fn clamp(&self) -> u32 {
+LL +         self.0.min(10)
+LL +     }
+   |
 
 warning: function definitions are not topologically sorted
   --> $DIR/main.rs:40:1
@@ -26,6 +37,15 @@ note: `late` is called from `uses_late` here
    |
 LL |     late();
    |     ^^^^^^
+help: move the item after its predecessor
+   |
+LL | fn uses_late() {
+LL |     late();
+LL | }
+LL + 
+LL + // `uses_late` calls `late`, so `late` must still follow `uses_late`.
+LL + fn late() {}
+   |
 
 warning: 2 warnings emitted
 

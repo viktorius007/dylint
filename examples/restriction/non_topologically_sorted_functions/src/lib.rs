@@ -1,27 +1,37 @@
 #![feature(rustc_private)]
 #![warn(unused_extern_crates)]
 
+extern crate rustc_errors;
+extern crate rustc_feature;
 extern crate rustc_hir;
+extern crate rustc_lexer;
 extern crate rustc_middle;
 extern crate rustc_span;
 
 use clippy_utils::{diagnostics::span_lint_and_then, is_test_function};
 use daggy::{
-    Dag, NodeIndex,
-    petgraph::{algo::kosaraju_scc, graph::DiGraph},
+    NodeIndex,
+    petgraph::{
+        algo::kosaraju_scc,
+        graph::DiGraph,
+        visit::{EdgeFiltered, EdgeRef},
+    },
 };
+use rustc_errors::Applicability;
 use rustc_hir::{
     BodyId, Expr, ExprKind, ImplItemKind, Item, ItemKind, Mod,
     def::DefKind,
     def_id::{DefId, LocalDefId, LocalModId},
     intravisit::{self, Visitor},
 };
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_span::Span;
+use rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
+use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_span::{BytePos, Span, Symbol, sym};
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    ops::Range,
 };
 
 dylint_linting::impl_late_lint! {
@@ -29,10 +39,10 @@ dylint_linting::impl_late_lint! {
     ///
     /// It enforces a relative order among module-level functions and associated functions and
     /// methods in `impl` blocks. Callers must precede their module-local callees. Functions called
-    /// by the same caller should appear in call order. A constraint is rejected if it would create
-    /// a cycle among functions or movable units, where each `impl` block moves as one unit.
-    /// Functions that reach each other through calls can appear in any relative order. Calls
-    /// through other modules count toward that group.
+    /// by the same caller should appear in call order. When requirements form a cycle, the lint drops
+    /// every requirement inside the cycle. Each `impl` block moves as one unit in its module, and methods
+    /// can move within their own `impl` block. Functions that reach each other through calls can appear in
+    /// any relative order. Calls through other modules count toward that group.
     ///
     /// ### Why is this bad?
     ///
@@ -92,6 +102,8 @@ struct NonTopologicallySortedFunctions {
     config: Config,
     calls: HashMap<LocalDefId, Vec<Callee>>,
     recursive_groups: HashMap<LocalDefId, usize>,
+    fix_windows: Vec<Span>,
+    shared_item_spans: HashSet<(BytePos, BytePos)>,
 }
 
 struct Callee {
@@ -181,6 +193,26 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
             })
             .collect();
         self.recursive_groups = Self::find_recursive_groups(&self.calls);
+        // A file can supply items to two modules, for example via #[path].
+        // Different spellings or hard links may give the same file separate source-map entries.
+        let source_map = cx.sess().source_map();
+        let mut files_by_hash = HashMap::new();
+        for file in source_map.files().iter().filter(|file| !file.is_imported()) {
+            let range = (file.start_pos, file.end_position());
+            if let Some(other) = files_by_hash.insert(file.src_hash, range) {
+                self.shared_item_spans.extend([other, range]);
+            }
+        }
+        let mut seen = HashSet::new();
+        for id in cx.tcx.hir_crate_items(()).free_items() {
+            let item = cx.tcx.hir_item(id);
+            if matches!(item.kind, ItemKind::Fn { .. } | ItemKind::Impl(..)) {
+                let range = (item.span.lo(), item.span.hi());
+                if !seen.insert(range) {
+                    self.shared_item_spans.insert(range);
+                }
+            }
+        }
     }
 
     fn check_mod(
@@ -240,17 +272,54 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
             .into_iter()
             .filter_map(|id| self.calls.get(&id).map(|callees| (id, callees)));
         for (caller_id, callees) in calls.clone() {
-            Self::build_caller_callee_constraint(caller_id, callees, &mut constraints);
+            self.build_caller_callee_constraint(caller_id, callees, &mut constraints);
         }
 
         for (caller_id, callees) in calls {
-            Self::build_call_order_constraints(caller_id, callees, &mut constraints);
+            self.build_call_order_constraints(caller_id, callees, &mut constraints);
         }
 
-        let violations = self.find_violations(cx, &constraints, &functions, &unit_spans);
+        let violations = Self::find_violations(cx, &constraints, &functions, &unit_spans);
 
-        for violation in violations {
-            Self::report_violation(cx, violation);
+        let level = cx.get_lint_level_spec(NON_TOPOLOGICALLY_SORTED_FUNCTIONS);
+        let mut edits: Vec<_> = violations
+            .iter()
+            .map(|violation| {
+                self.move_item(cx, violation.span_second_item, violation.span_first_item)
+            })
+            .collect();
+        let mut candidates: Vec<_> = edits
+            .iter()
+            .enumerate()
+            .filter(|_| !level.is_allow() && !level.is_expect())
+            .filter_map(|(index, edit)| {
+                edit.as_ref()
+                    .map(|(_, destination, _)| (index, destination.lo()))
+            })
+            .collect();
+        // Prefer the latest destination. In particular, an outer move can carry a method
+        // along with its impl so the inner move can be offered against the new spans next run.
+        candidates.sort_by_key(|&(_, destination)| std::cmp::Reverse(destination));
+        let mut deferred = HashSet::new();
+        for (index, _) in candidates {
+            let Some((removal, destination, _)) = &edits[index] else {
+                continue;
+            };
+            let window = removal.with_hi(destination.lo());
+            if self
+                .fix_windows
+                .iter()
+                .any(|other| window.lo() <= other.hi() && other.lo() <= window.hi())
+            {
+                deferred.insert(index);
+                edits[index] = None;
+            } else {
+                self.fix_windows.push(window);
+            }
+        }
+
+        for (index, (violation, edit)) in violations.into_iter().zip(edits).enumerate() {
+            Self::report_violation(cx, violation, edit, deferred.contains(&index));
         }
     }
 }
@@ -261,6 +330,8 @@ impl NonTopologicallySortedFunctions {
             config: dylint_linting::config_or_default(env!("CARGO_PKG_NAME")),
             calls: HashMap::new(),
             recursive_groups: HashMap::new(),
+            fix_windows: Vec::new(),
+            shared_item_spans: HashSet::new(),
         }
     }
 
@@ -277,15 +348,9 @@ impl NonTopologicallySortedFunctions {
             }
         }
 
-        let groups = kosaraju_scc(&graph);
-        groups
+        Self::cyclic_members(kosaraju_scc(&graph))
             .into_iter()
-            .enumerate()
-            .filter(|(_, members)| members.len() > 1)
-            .flat_map(|(group, members)| {
-                let graph = &graph;
-                members.into_iter().map(move |node| (graph[node], group))
-            })
+            .map(|(node, group)| (graph[node], group))
             .collect()
     }
 
@@ -302,6 +367,7 @@ impl NonTopologicallySortedFunctions {
 
     /// Build caller-callee constraints: each caller must come before its callees.
     fn build_caller_callee_constraint(
+        &self,
         caller_id: LocalDefId,
         callees: &[Callee],
         constraints: &mut ConstraintGraph,
@@ -311,12 +377,11 @@ impl NonTopologicallySortedFunctions {
             call_span,
         } in callees
         {
-            // If this constraint would introduce a cycle, keep the constraints added by
-            // earlier callers (callers are visited in source order).
-            let _: bool = constraints.add(
+            constraints.add(
                 caller_id,
                 callee_local_def_id,
                 ConstraintReason::CallerCallee { call_span },
+                &self.recursive_groups,
             );
         }
     }
@@ -324,6 +389,7 @@ impl NonTopologicallySortedFunctions {
     /// Build call-order constraints: if a caller calls `foo` before `bar`, then `foo` must be
     /// defined before `bar`.
     fn build_call_order_constraints(
+        &self,
         caller_id: LocalDefId,
         callees: &[Callee],
         constraints: &mut ConstraintGraph,
@@ -332,10 +398,7 @@ impl NonTopologicallySortedFunctions {
             for j in (i + 1)..callees.len() {
                 let a = callees[i].callee_local_def_id;
                 let b = callees[j].callee_local_def_id;
-                // Caller-callee constraints take precedence over call-order constraints.
-                // Skip this call-order constraint if adding it would close a cycle in the
-                // constraints accumulated thus far.
-                let _: bool = constraints.add(
+                constraints.add(
                     a,
                     b,
                     ConstraintReason::CallOrder {
@@ -343,36 +406,50 @@ impl NonTopologicallySortedFunctions {
                         first_call_span: callees[i].call_span,
                         second_call_span: callees[j].call_span,
                     },
+                    &self.recursive_groups,
                 );
             }
         }
     }
 
     fn find_violations(
-        &self,
         cx: &LateContext<'_>,
         constraints: &ConstraintGraph,
         functions: &HashMap<LocalDefId, Span>,
         unit_spans: &HashMap<LocalDefId, Span>,
     ) -> Vec<Violation> {
+        let units_in_conflict = Self::cyclic_members(kosaraju_scc(&constraints.unit_graph));
+        let internal_edges = EdgeFiltered::from_fn(&constraints.function_graph, |edge| {
+            let graph = &constraints.function_graph;
+            constraints.unit_of(graph[edge.source()]) == constraints.unit_of(graph[edge.target()])
+        });
+        let functions_in_conflict = Self::cyclic_members(kosaraju_scc(&internal_edges));
+
         let mut violations: Vec<Violation> = constraints
-            .function_dag
+            .function_graph
             .raw_edges()
             .iter()
             .filter_map(|edge| {
-                let a = constraints.function_dag[edge.source()];
-                let b = constraints.function_dag[edge.target()];
-                // Keep the original constraint arbitration for pairs outside the group.
-                if self
-                    .recursive_groups
-                    .get(&a)
-                    .is_some_and(|group| self.recursive_groups.get(&b) == Some(group))
-                {
-                    return None;
-                }
+                let a = constraints.function_graph[edge.source()];
+                let b = constraints.function_graph[edge.target()];
                 let unit_a = constraints.unit_of(a);
                 let unit_b = constraints.unit_of(b);
                 let within_unit = unit_a == unit_b;
+                let (groups, from, to) = if within_unit {
+                    (&functions_in_conflict, edge.source(), edge.target())
+                } else {
+                    (
+                        &units_in_conflict,
+                        constraints.unit_node_indices[&unit_a],
+                        constraints.unit_node_indices[&unit_b],
+                    )
+                };
+                if groups
+                    .get(&from)
+                    .is_some_and(|group| groups.get(&to) == Some(group))
+                {
+                    return None;
+                }
                 // Compare unit spans across units, but function spans within one `impl` block.
                 let span_a = if within_unit {
                     functions.get(&a)?
@@ -425,6 +502,15 @@ impl NonTopologicallySortedFunctions {
         violations
     }
 
+    fn cyclic_members(groups: Vec<Vec<NodeIndex>>) -> HashMap<NodeIndex, usize> {
+        groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, members)| members.len() > 1)
+            .flat_map(|(group, members)| members.into_iter().map(move |node| (node, group)))
+            .collect()
+    }
+
     fn compare_violations(a: &Violation, b: &Violation) -> Ordering {
         a.span_second_item
             .source_callsite()
@@ -444,7 +530,208 @@ impl NonTopologicallySortedFunctions {
             .then(a.name_first_fn.cmp(&b.name_first_fn))
     }
 
-    fn report_violation(cx: &LateContext<'_>, violation: Violation) {
+    fn move_item(
+        &self,
+        cx: &LateContext<'_>,
+        item: Span,
+        after: Span,
+    ) -> Option<(Span, Span, String)> {
+        if item.from_expansion()
+            || after.from_expansion()
+            || item.ctxt() != after.ctxt()
+            || self
+                .shared_item_spans
+                .iter()
+                .any(|&(lo, hi)| lo < after.hi() && item.lo() < hi)
+        {
+            return None;
+        }
+        let source_map = cx.sess().source_map();
+        let file = source_map.lookup_source_file(item.lo());
+        if file.is_imported() || !file.contains(after.hi()) || !file.normalized_pos.is_empty() {
+            return None;
+        }
+        let source = file.src.as_ref()?;
+        let offset = |pos: BytePos| (pos - file.start_pos).0 as usize;
+        let lo = Self::leading_trivia(source, offset(item.lo()))?;
+        let start = Self::line_start(source, lo)?;
+        let end = Self::line_end(source, offset(item.hi()))?;
+        let destination = Self::line_end(source, offset(after.hi()))?;
+        if end > offset(after.lo())
+            || end >= destination
+            || Self::has_expansion(&source[start..destination])
+        {
+            return None;
+        }
+
+        // Carry a separating blank line when there is one. Rotate the line separator
+        // at EOF so the move preserves both the number of bytes and the number of lines.
+        let blank = usize::from(source[end..].starts_with('\n'));
+        let mut text = source[end..end + blank].to_owned();
+        let moved = source.get(start..end)?;
+        if source[..destination].ends_with('\n') {
+            text.push_str(moved);
+        } else {
+            text.push('\n');
+            text.push_str(moved.strip_suffix('\n')?);
+        }
+
+        let pos = |index| file.start_pos + BytePos(index);
+        let removal = item
+            .with_lo(pos(u32::try_from(start).ok()?))
+            .with_hi(pos(u32::try_from(end + blank).ok()?));
+        let insertion = after
+            .with_hi(pos(u32::try_from(destination).ok()?))
+            .shrink_to_hi();
+        Some((removal, insertion, text))
+    }
+
+    fn tokens(source: &str) -> Vec<(TokenKind, Range<usize>)> {
+        let mut offset = 0;
+        tokenize(source, FrontmatterAllowed::No)
+            .filter_map(|token| {
+                let start = offset;
+                offset += token.len as usize;
+                (token.kind != TokenKind::Whitespace).then_some((token.kind, start..offset))
+            })
+            .collect()
+    }
+
+    fn leading_trivia(source: &str, mut start: usize) -> Option<usize> {
+        let tokens = Self::tokens(source.get(..start)?);
+        let mut tokens = tokens.iter().rev();
+        while let Some((kind, range)) = tokens.next() {
+            match kind {
+                TokenKind::LineComment {
+                    doc_style: Some(DocStyle::Outer),
+                }
+                | TokenKind::BlockComment {
+                    doc_style: Some(DocStyle::Outer),
+                    ..
+                } => {
+                    start = range.start;
+                }
+                TokenKind::LineComment { doc_style: None }
+                | TokenKind::BlockComment {
+                    doc_style: None, ..
+                } if Self::line_start(source, range.start).is_some()
+                    && source[range.end..start]
+                        .bytes()
+                        .filter(|&byte| byte == b'\n')
+                        .count()
+                        <= 1 =>
+                {
+                    start = range.start;
+                }
+                TokenKind::LineComment { doc_style: None }
+                | TokenKind::BlockComment {
+                    doc_style: None, ..
+                } => {}
+                TokenKind::CloseBracket => {
+                    let mut depth = 1;
+                    for (kind, _) in tokens.by_ref() {
+                        match kind {
+                            TokenKind::CloseBracket => depth += 1,
+                            TokenKind::OpenBracket => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if let Some((TokenKind::Pound, pound)) = tokens.find(|(kind, _)| {
+                        !matches!(
+                            kind,
+                            TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
+                        )
+                    }) {
+                        start = pound.start;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Some(start)
+    }
+
+    fn line_start(source: &str, pos: usize) -> Option<usize> {
+        let before = source.get(..pos)?;
+        let start = before.rfind('\n').map_or(0, |index| index + 1);
+        before[start..].trim().is_empty().then_some(start)
+    }
+
+    fn line_end(source: &str, pos: usize) -> Option<usize> {
+        let after = source.get(pos..)?;
+        let end = after.find('\n').unwrap_or(after.len());
+        let rest = after[..end].trim();
+        if rest.is_empty()
+            || (rest.starts_with("//")
+                && matches!(
+                    tokenize(rest, FrontmatterAllowed::No).next()?.kind,
+                    TokenKind::LineComment { doc_style: None }
+                ))
+        {
+            Some(pos + end + usize::from(end < after.len()))
+        } else {
+            None
+        }
+    }
+
+    fn has_expansion(source: &str) -> bool {
+        let tokens = Self::tokens(source);
+        let tokens: Vec<_> = tokens
+            .iter()
+            .filter(|(kind, _)| {
+                !matches!(
+                    kind,
+                    TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
+                )
+            })
+            .collect();
+        for (index, (kind, _)) in tokens.iter().enumerate() {
+            // Macro invocations and macro_rules definitions both have an identifier
+            // before the bang. Negation and the never type do not use this form.
+            if *kind == TokenKind::Bang
+                && index > 0
+                && matches!(tokens[index - 1].0, TokenKind::Ident | TokenKind::RawIdent)
+                && tokens.get(index + 1).is_some_and(|next| {
+                    matches!(
+                        next.0,
+                        TokenKind::OpenParen
+                            | TokenKind::OpenBracket
+                            | TokenKind::OpenBrace
+                            | TokenKind::Ident
+                            | TokenKind::RawIdent
+                    )
+                })
+            {
+                return true;
+            }
+            if *kind == TokenKind::Pound {
+                let Some([(TokenKind::OpenBracket, _), (TokenKind::Ident, name)]) =
+                    tokens.get(index + 1..index + 3)
+                else {
+                    return true;
+                };
+                let name = Symbol::intern(&source[name.clone()]);
+                if !rustc_feature::is_builtin_attr_name(name)
+                    || matches!(name, sym::cfg_attr | sym::derive | sym::macro_use)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn report_violation(
+        cx: &LateContext<'_>,
+        violation: Violation,
+        edit: Option<(Span, Span, String)>,
+        deferred: bool,
+    ) {
         let Violation {
             name_first_fn,
             name_second_fn,
@@ -478,6 +765,16 @@ impl NonTopologicallySortedFunctions {
                     ),
                 });
 
+                if let Some((removal, insertion, text)) = edit {
+                    diag.multipart_suggestion(
+                        "move the item after its predecessor",
+                        vec![(removal, String::new()), (insertion, text)],
+                        Applicability::MachineApplicable,
+                    );
+                } else if !deferred {
+                    diag.help("move this item by hand");
+                }
+
                 match reason {
                     ConstraintReason::CallerCallee { call_span } => {
                         diag.span_note(
@@ -506,20 +803,13 @@ impl NonTopologicallySortedFunctions {
     }
 }
 
-#[derive(Default)]
 struct ConstraintGraph {
-    /// Stores function `LocalDefId`s as nodes and accepted ordering constraints as edges whose
-    /// weights explain why the constraint exists.
-    function_dag: Dag<LocalDefId, ConstraintReason>,
-    /// Maps each function's `LocalDefId` to the `NodeIndex` required by `daggy`, ensuring that all
-    /// constraints involving the same function use the same node.
+    function_graph: DiGraph<LocalDefId, ConstraintReason>,
     function_node_indices: HashMap<LocalDefId, NodeIndex>,
-    /// Each free function and each `impl` block is one movable unit.
-    unit_dag: Dag<LocalDefId, ()>,
+    // Each free function and each impl block moves as one unit.
+    unit_graph: DiGraph<LocalDefId, ()>,
     unit_node_indices: HashMap<LocalDefId, NodeIndex>,
     function_unit_map: HashMap<LocalDefId, LocalDefId>,
-    /// Whether another rule already places every `impl` block before every module-level
-    /// function.
     impl_blocks_before_functions: bool,
 }
 
@@ -529,75 +819,62 @@ impl ConstraintGraph {
         impl_blocks_before_functions: bool,
     ) -> Self {
         Self {
+            function_graph: DiGraph::new(),
+            function_node_indices: HashMap::new(),
+            unit_graph: DiGraph::new(),
+            unit_node_indices: HashMap::new(),
             function_unit_map,
             impl_blocks_before_functions,
-            ..Self::default()
         }
     }
 
-    fn add(&mut self, before: LocalDefId, after: LocalDefId, reason: ConstraintReason) -> bool {
-        // A constraint that puts a module-level function before an `impl` block contradicts the
-        // fixed layout, so it is rejected like a constraint that would close a cycle.
-        if self.impl_blocks_before_functions
-            && !self.is_in_impl_block(before)
-            && self.is_in_impl_block(after)
+    fn add(
+        &mut self,
+        before: LocalDefId,
+        after: LocalDefId,
+        reason: ConstraintReason,
+        recursive_groups: &HashMap<LocalDefId, usize>,
+    ) {
+        if before == after
+            || !self.function_unit_map.contains_key(&before)
+            || !self.function_unit_map.contains_key(&after)
+            || recursive_groups
+                .get(&before)
+                .is_some_and(|group| recursive_groups.get(&after) == Some(group))
+            || (self.impl_blocks_before_functions
+                && !self.is_in_impl_block(before)
+                && self.is_in_impl_block(after))
         {
-            return false;
+            return;
         }
 
-        let before_index = *self
+        let from = *self
             .function_node_indices
             .entry(before)
-            .or_insert_with(|| self.function_dag.add_node(before));
-        let after_index = *self
+            .or_insert_with(|| self.function_graph.add_node(before));
+        let to = *self
             .function_node_indices
             .entry(after)
-            .or_insert_with(|| self.function_dag.add_node(after));
+            .or_insert_with(|| self.function_graph.add_node(after));
 
-        if self
-            .function_dag
-            .find_edge(before_index, after_index)
-            .is_some()
-        {
-            return true;
+        // Keep the direct call as the diagnostic reason when both rules propose this edge.
+        if self.function_graph.find_edge(from, to).is_none() {
+            self.function_graph.add_edge(from, to, reason);
         }
 
         let before_unit = self.unit_of(before);
         let after_unit = self.unit_of(after);
-
         if before_unit != after_unit {
-            let before_unit_index = *self
+            let from = *self
                 .unit_node_indices
                 .entry(before_unit)
-                .or_insert_with(|| self.unit_dag.add_node(before_unit));
-            let after_unit_index = *self
+                .or_insert_with(|| self.unit_graph.add_node(before_unit));
+            let to = *self
                 .unit_node_indices
                 .entry(after_unit)
-                .or_insert_with(|| self.unit_dag.add_node(after_unit));
-
-            // A function-level DAG alone can accept `method_a < free_fn < method_b`, even
-            // though both methods belong to the same indivisible `impl` block.
-            if self
-                .unit_dag
-                .find_edge(before_unit_index, after_unit_index)
-                .is_none()
-                && self
-                    .unit_dag
-                    .add_edge(before_unit_index, after_unit_index, ())
-                    .is_err()
-            {
-                return false;
-            }
+                .or_insert_with(|| self.unit_graph.add_node(after_unit));
+            self.unit_graph.update_edge(from, to, ());
         }
-
-        // Cross-unit cycles were ruled out above, but adding a function edge could still
-        // create a cycle within one unit.
-        let added = self
-            .function_dag
-            .add_edge(before_index, after_index, reason)
-            .is_ok();
-        debug_assert!(before_unit == after_unit || added);
-        added
     }
 
     fn is_in_impl_block(&self, function: LocalDefId) -> bool {
@@ -605,12 +882,7 @@ impl ConstraintGraph {
     }
 
     fn unit_of(&self, function: LocalDefId) -> LocalDefId {
-        // Callees outside the current module are not collected as movable units. Keep treating
-        // them as individual nodes, as the function graph already does.
-        self.function_unit_map
-            .get(&function)
-            .copied()
-            .unwrap_or(function)
+        self.function_unit_map[&function]
     }
 }
 
@@ -676,4 +948,36 @@ fn ui_main_rs_are_equal() {
         ui_ignore_test_functions_main_rs,
         ui_check_test_functions_main_rs
     );
+}
+
+#[test]
+fn rustfix_reaches_a_stable_order_over_multiple_passes() {
+    for (result, next_source) in [
+        (
+            include_str!("../ui_fix/overlap.fixed"),
+            include_str!("../ui_fix/second_pass.rs"),
+        ),
+        (
+            include_str!("../ui_fix/second_pass.fixed"),
+            include_str!("../ui_fix/clean.rs"),
+        ),
+        (
+            include_str!("../ui_fix/beside_group.fixed"),
+            include_str!("../ui_fix/beside_group_second.rs"),
+        ),
+        (
+            include_str!("../ui_fix/beside_group_second.fixed"),
+            include_str!("../ui_fix/beside_group_clean.rs"),
+        ),
+        (
+            include_str!("../ui_fix/macro_scope.fixed"),
+            include_str!("../ui_fix/macro_scope.rs"),
+        ),
+    ] {
+        assert_eq!(result.as_bytes(), next_source.as_bytes());
+    }
+
+    dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), "ui_fix")
+        .rustc_flags(["--edition=2024"])
+        .run();
 }

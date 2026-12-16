@@ -1,0 +1,22 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/./auxiliary/../auxiliary/shared_order.rs:8:1
+   |
+LL | pub fn a() {}
+   | ^^^^^^^^^^^^^ function `reverse::shared::a` should be defined after `reverse::shared::b`
+   |
+   = help: move reverse::shared::a's definition to later in the module
+   = help: move this item by hand
+note: `reverse::shared::caller` calls `reverse::shared::b` here
+  --> $DIR/./auxiliary/../auxiliary/shared_order.rs:4:5
+   |
+LL |     start();
+   |     ^^^^^^^
+note: `reverse::shared::caller` calls `reverse::shared::a` here
+  --> $DIR/./auxiliary/../auxiliary/shared_order.rs:5:5
+   |
+LL |     finish();
+   |     ^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+
+warning: 1 warning emitted
+

@@ -1,0 +1,27 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/second_pass.rs:16:5
+   |
+LL |     fn callee() {}
+   |     ^^^^^^^^^^^^^^ function `S::callee` should be defined after `S::caller`
+   |
+   = help: move S::callee's definition to later in the impl block
+note: `S::callee` is called from `S::caller` here
+  --> $DIR/second_pass.rs:19:9
+   |
+LL |         Self::callee();
+   |         ^^^^^^^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL |     fn caller() {
+LL |         Self::callee();
+LL |     }
+LL + 
+LL +     // This comment belongs to the callee.
+LL +     /// Documentation for the callee.
+LL +     #[inline] // Applies to the callee.
+LL +     fn callee() {}
+   |
+
+warning: 1 warning emitted
+

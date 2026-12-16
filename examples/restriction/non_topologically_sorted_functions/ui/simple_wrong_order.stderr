@@ -11,6 +11,13 @@ note: `bar` is called from `foo` here
 LL |     bar();
    |     ^^^^^
    = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | fn foo() {
+LL |     bar();
+LL ~ }
+LL + fn bar() {}
+   |
 
 warning: 1 warning emitted
 

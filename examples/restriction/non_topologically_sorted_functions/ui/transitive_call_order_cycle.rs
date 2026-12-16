@@ -1,27 +1,18 @@
-// Regression test for issue #2012.
-//
-// Because `main` calls `fourth` before `second`, call ordering prefers `fourth < second`.
-// However, the caller-callee constraints take precedence and require
-// `second < third < fourth`. The call-order constraint must therefore be discarded to
-// avoid a transitive cycle.
-//
-// Four functions are minimal for this bug. A three-function example would produce only an
-// exact reverse pair: `second < third` from a caller-callee constraint and `third < second`
-// from call ordering. The old implementation already detected and discarded such a pair.
-// Reproducing an undetected cycle therefore requires three non-root functions:
-// `fourth < second < third < fourth`.
+// Regression test for issue #2012. Call order proposes `fourth < second`.
+// Direct calls propose `second < third < fourth`. None of these three
+// requirements can survive the resulting cycle.
 
 fn main() {
     fourth();
     second();
 }
 
-fn second() {
-    third();
-}
+fn fourth() {}
 
 fn third() {
     fourth();
 }
 
-fn fourth() {}
+fn second() {
+    third();
+}

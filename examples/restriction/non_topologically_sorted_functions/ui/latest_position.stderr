@@ -11,6 +11,15 @@ note: `misplaced` is called from `latest_predecessor` here
 LL |     misplaced();
    |     ^^^^^^^^^^^
    = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | fn earlier_predecessor() {
+LL |     misplaced();
+...
+LL |     misplaced();
+LL ~ }
+LL + fn misplaced() {}
+   |
 
 warning: 1 warning emitted
 
