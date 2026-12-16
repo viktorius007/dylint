@@ -1,0 +1,35 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/bridge_first.rs:4:1
+   |
+LL | / fn bridge() {
+LL | |     one();
+LL | |     two();
+LL | |     three();
+LL | |     four();
+LL | | }
+   | |_^ function `bridge` should be defined after `main`
+   |
+   = help: move bridge's definition to later in the module
+note: `bridge` is called from `main` here
+  --> $DIR/bridge_first.rs:20:5
+   |
+LL |     bridge();
+   |     ^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | fn one() {}
+LL |
+...
+LL |     bridge();
+LL ~ }
+LL + fn bridge() {
+LL +     one();
+LL +     two();
+LL +     three();
+LL +     four();
+LL + }
+   |
+
+warning: 1 warning emitted
+

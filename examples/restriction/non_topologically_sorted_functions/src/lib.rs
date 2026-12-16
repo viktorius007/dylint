@@ -301,33 +301,58 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
             .enumerate()
             .filter(|_| !level.is_allow() && !level.is_expect())
             .filter_map(|(index, edit)| {
-                edit.as_ref()
-                    .map(|(_, destination, _)| (index, destination.lo()))
+                let (removal, insertion, text) = edit.as_ref()?;
+                Some((index, *removal, *insertion, text))
             })
             .collect();
-        // Prefer the latest destination. In particular, an outer move can carry a method
-        // along with its impl so the inner move can be offered against the new spans next run.
-        candidates.sort_by_key(|&(_, destination)| std::cmp::Reverse(destination));
+        // An outer move can carry a method along with its impl, so prefer the latest
+        // destination. For a shared destination, insert disjoint items in source order.
+        candidates.sort_by_key(|&(_, removal, insertion, _)| {
+            (std::cmp::Reverse(insertion.lo()), removal.lo())
+        });
         let mut deferred = HashSet::new();
-        for (index, _) in candidates {
-            let Some((removal, destination, _)) = &edits[index] else {
-                continue;
-            };
-            let window = removal.with_hi(destination.lo());
+        let mut suggestions = HashMap::new();
+        for group in candidates.chunk_by(|a, b| a.2.lo() == b.2.lo()) {
+            let (first_index, first_removal, insertion, _) = group[0];
+            let window = first_removal.with_hi(insertion.lo());
+            deferred.extend(group.iter().map(|&(index, ..)| index));
             if self
                 .fix_windows
                 .iter()
                 .any(|other| window.lo() <= other.hi() && other.lo() <= window.hi())
             {
-                deferred.insert(index);
-            } else {
-                self.fix_windows.push(window);
+                continue;
             }
+            self.fix_windows.push(window);
+            deferred.remove(&first_index);
+            let mut removals: Vec<(Span, String)> = Vec::new();
+            let mut moved = String::new();
+            for &(_, removal, _, text) in group {
+                if let Some((last, _)) = removals.last_mut() {
+                    if removal.lo() < last.hi() {
+                        continue;
+                    }
+                    if removal.lo() == last.hi() {
+                        *last = last.with_hi(removal.hi());
+                    } else {
+                        removals.push((removal, String::new()));
+                    }
+                } else {
+                    removals.push((removal, String::new()));
+                }
+                moved.push_str(text);
+            }
+            removals.push((insertion, moved));
+            suggestions.insert(first_index, removals);
         }
 
         for (index, (violation, edit)) in violations.into_iter().zip(edits).enumerate() {
             if !deferred.contains(&index) {
-                Self::report_violation(cx, violation, edit);
+                let suggestion = suggestions.remove(&index).or_else(|| {
+                    let (removal, insertion, text) = edit?;
+                    Some(vec![(removal, String::new()), (insertion, text)])
+                });
+                Self::report_violation(cx, violation, suggestion);
             }
         }
     }
@@ -718,7 +743,7 @@ impl NonTopologicallySortedFunctions {
     fn report_violation(
         cx: &LateContext<'_>,
         violation: Violation,
-        edit: Option<(Span, Span, String)>,
+        edit: Option<Vec<(Span, String)>>,
     ) {
         let Violation {
             name_first_fn,
@@ -753,10 +778,10 @@ impl NonTopologicallySortedFunctions {
                     ),
                 });
 
-                if let Some((removal, insertion, text)) = edit {
+                if let Some(edits) = edit {
                     diag.multipart_suggestion(
                         "move the item after its predecessor",
-                        vec![(removal, String::new()), (insertion, text)],
+                        edits,
                         Applicability::MachineApplicable,
                     );
                 } else {
@@ -956,6 +981,14 @@ fn rustfix_reaches_a_stable_order_over_multiple_passes() {
         (
             include_str!("../ui_fix/beside_group_second.fixed"),
             include_str!("../ui_fix/beside_group_clean.rs"),
+        ),
+        (
+            include_str!("../ui_fix/bridge_first.fixed"),
+            include_str!("../ui_fix/bridge_second.rs"),
+        ),
+        (
+            include_str!("../ui_fix/bridge_second.fixed"),
+            include_str!("../ui_fix/bridge_clean.rs"),
         ),
         (
             include_str!("../ui_fix/macro_scope.fixed"),
