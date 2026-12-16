@@ -1,0 +1,27 @@
+error: function definitions are not topologically sorted
+  --> $DIR/body_macro.rs:5:1
+   |
+LL | / fn callee() -> bool {
+LL | |     matches!(Some(1), Some(_))
+LL | | }
+   | |_^ function `callee` should be defined after `main`
+   |
+   = help: move callee's definition to later in the module
+note: `callee` is called from `main` here
+  --> $DIR/body_macro.rs:10:13
+   |
+LL |     let _ = callee();
+   |             ^^^^^^^^
+   = note: requested on the command line with `-D non-topologically-sorted-functions`
+help: move the item after its predecessor
+   |
+LL | fn main() {
+LL |     let _ = callee();
+LL ~ }
+LL + fn callee() -> bool {
+LL +     matches!(Some(1), Some(_))
+LL + }
+   |
+
+error: aborting due to 1 previous error
+

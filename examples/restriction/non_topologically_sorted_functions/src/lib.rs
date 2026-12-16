@@ -2,7 +2,6 @@
 #![warn(unused_extern_crates)]
 
 extern crate rustc_errors;
-extern crate rustc_feature;
 extern crate rustc_hir;
 extern crate rustc_lexer;
 extern crate rustc_middle;
@@ -26,7 +25,7 @@ use rustc_hir::{
 };
 use rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
-use rustc_span::{BytePos, Span, Symbol, sym};
+use rustc_span::{BytePos, Span};
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
@@ -223,6 +222,7 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
     ) {
         // Collect module-level functions and associated functions and methods from `impl` blocks
         // in source order.
+        let mut macro_definitions = Vec::new();
         let mut def_order: Vec<LocalDefId> = vec![];
         let mut functions: HashMap<LocalDefId, Span> = HashMap::new();
         let mut unit_spans: HashMap<LocalDefId, Span> = HashMap::new();
@@ -258,6 +258,9 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
                         }
                     }
                 }
+                ItemKind::Macro(_, definition, _) if definition.macro_rules => {
+                    macro_definitions.push(item.span.source_callsite());
+                }
                 _ => {}
             }
         }
@@ -285,7 +288,12 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
         let edits: Vec<_> = violations
             .iter()
             .map(|violation| {
-                self.move_item(cx, violation.span_second_item, violation.span_first_item)
+                self.move_item(
+                    cx,
+                    violation.span_second_item,
+                    violation.span_first_item,
+                    &macro_definitions,
+                )
             })
             .collect();
         let mut candidates: Vec<_> = edits
@@ -536,6 +544,7 @@ impl NonTopologicallySortedFunctions {
         cx: &LateContext<'_>,
         item: Span,
         after: Span,
+        macro_definitions: &[Span],
     ) -> Option<(Span, Span, String)> {
         if item.from_expansion()
             || after.from_expansion()
@@ -560,7 +569,10 @@ impl NonTopologicallySortedFunctions {
         let destination = Self::line_end(source, offset(after.hi()))?;
         if end > offset(after.lo())
             || end >= destination
-            || Self::has_expansion(&source[start..destination])
+            || macro_definitions
+                .iter()
+                .any(|definition| item.lo() < definition.hi() && definition.lo() < after.hi())
+            || Self::has_textual_macro_binding(&source[start..destination])
         {
             return None;
         }
@@ -686,49 +698,19 @@ impl NonTopologicallySortedFunctions {
         Some(pos + consumed)
     }
 
-    fn has_expansion(source: &str) -> bool {
+    fn has_textual_macro_binding(source: &str) -> bool {
+        // The HIR exposes macro definitions produced by active expansions. Also check
+        // written declarations and imports, including ones disabled by cfg.
         let tokens = Self::tokens(source);
-        let tokens: Vec<_> = tokens
-            .iter()
-            .filter(|(kind, _)| {
-                !matches!(
-                    kind,
-                    TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
-                )
-            })
-            .collect();
-        for (index, (kind, _)) in tokens.iter().enumerate() {
-            // Macro invocations and macro_rules definitions both have an identifier
-            // before the bang. Negation and the never type do not use this form.
-            if *kind == TokenKind::Bang
-                && index > 0
-                && matches!(tokens[index - 1].0, TokenKind::Ident | TokenKind::RawIdent)
-                && tokens.get(index + 1).is_some_and(|next| {
-                    matches!(
-                        next.0,
-                        TokenKind::OpenParen
-                            | TokenKind::OpenBracket
-                            | TokenKind::OpenBrace
-                            | TokenKind::Ident
-                            | TokenKind::RawIdent
-                    )
-                })
-            {
-                return true;
+        let mut previous = None;
+        for (kind, range) in tokens {
+            match kind {
+                TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
+                TokenKind::Ident if &source[range.clone()] == "macro_use" => return true,
+                TokenKind::Bang if previous == Some("macro_rules") => return true,
+                _ => {}
             }
-            if *kind == TokenKind::Pound {
-                let Some([(TokenKind::OpenBracket, _), (TokenKind::Ident, name)]) =
-                    tokens.get(index + 1..index + 3)
-                else {
-                    return true;
-                };
-                let name = Symbol::intern(&source[name.clone()]);
-                if !rustc_feature::is_builtin_attr_name(name)
-                    || matches!(name, sym::cfg_attr | sym::derive | sym::macro_use)
-                {
-                    return true;
-                }
-            }
+            previous = Some(&source[range]);
         }
         false
     }

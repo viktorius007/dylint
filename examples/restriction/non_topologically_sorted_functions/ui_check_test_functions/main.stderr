@@ -5,13 +5,20 @@ LL | fn helper() {}
    | ^^^^^^^^^^^^^^ function `helper` should be defined after `test`
    |
    = help: move helper's definition to later in the module
-   = help: move this item by hand
 note: `helper` is called from `test` here
   --> $DIR/main.rs:5:5
    |
 LL |     helper();
    |     ^^^^^^^^
    = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | #[test]
+LL | fn test() {
+LL |     helper();
+LL ~ }
+LL + fn helper() {}
+   |
 
 warning: 1 warning emitted
 

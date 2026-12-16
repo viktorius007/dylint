@@ -57,3 +57,29 @@ cannot verify that the move preserves the item's meaning.
   module's functions. Judgement must often be exercised to address the lint's warnings.
 - Calls through trait methods may not constrain the position of their concrete
   implementation.
+
+### Applying fixes
+
+`cargo dylint --fix --lib non_topologically_sorted_functions` applies the
+available moves. Run the lint again after applying fixes. A move can change
+which item needs to move next.
+
+The fix carries each item with its attributes and attached comments. It can
+move an ordinary macro invocation with its item. A move that crosses a textual
+macro binding can change name resolution, so that finding still needs manual
+attention. Source shared by multiple modules and items produced by macro
+expansion can also require manual attention.
+
+#### What the fix does not preserve
+
+Moving items changes source positions. For example, a
+`#[track_caller]` function that returns
+`std::panic::Location::caller().line()` can return a different line
+number when its caller moves. This also applies to `line!`, `column!`,
+panic locations and debug information. Moving `#[test]` functions can change
+the test listing order.
+
+The source file's bytes can change. For example, a constant that compares a
+fixed byte of `include_bytes!("main.rs")` with the first letter of a function
+name can fail after the functions are reordered. The same applies to
+`include_str!` used to read the edited file.

@@ -1,10 +1,11 @@
 // run-rustfix
 // rustfix-only-machine-applicable
-
-fn answer() -> u32 {
-    line!()
-}
+// compile-flags: -Dnon_topologically_sorted_functions
 
 fn main() {
     let _ = answer();
+}
+
+fn answer() -> u32 {
+    line!()
 }
