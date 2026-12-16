@@ -1,7 +1,7 @@
 // run-rustfix
 // rustfix-only-machine-applicable
 
-fn increment(items: impl ::core::iter::IntoIterator<Item = u32>) -> Vec<u32> {
+fn increment(items: impl IntoIterator<Item = u32>) -> Vec<u32> {
     items.into_iter().map(|item| item + 1).collect()
 }
 

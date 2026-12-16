@@ -7,7 +7,7 @@ LL | fn increment(items: impl Iterator<Item = u32>) -> Vec<u32> {
    = note: requested on the command line with `-D arg-iter`
 help: consider using `IntoIterator` instead of `Iterator` for parameter `impl Iterator<Item = u32>`
    |
-LL ~ fn increment(items: impl ::core::iter::IntoIterator<Item = u32>) -> Vec<u32> {
+LL ~ fn increment(items: impl IntoIterator<Item = u32>) -> Vec<u32> {
 LL ~     items.into_iter().map(|item| item + 1).collect()
    |
 

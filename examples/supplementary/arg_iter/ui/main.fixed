@@ -7,13 +7,13 @@ fn good<I: IntoIterator<Item = u32>>(iter: I) {
     }
 }
 
-fn bad<I: ::core::iter::IntoIterator<Item = u32>>(iter: I) {
+fn bad<I: IntoIterator<Item = u32>>(iter: I) {
     for item in iter {
         println!("{item}");
     }
 }
 
-fn bad_with_type_parameter<T: std::fmt::Debug, I: ::core::iter::IntoIterator<Item = T>>(iter: I) {
+fn bad_with_type_parameter<T: std::fmt::Debug, I: IntoIterator<Item = T>>(iter: I) {
     for item in iter {
         println!("{item:?}");
     }

@@ -11,9 +11,9 @@ use clippy_utils::{diagnostics::span_lint_and_then, is_trait_impl_item, source::
 use rustc_attr_ir::{AttributeKind, LangItem};
 use rustc_errors::Applicability;
 use rustc_hir::{
-    BindingMode, Body, Constness, Expr, ExprKind, FnDecl, GenericBound, HirId, Node, PatKind, Path,
-    QPath,
-    def::{DefKind, Res},
+    BindingMode, Body, Constness, Expr, ExprKind, FnDecl, GenericBound, GenericParamKind, HirId,
+    Node, PatKind, Path, QPath,
+    def::{DefKind, Namespace, Res},
     intravisit::FnKind,
 };
 use rustc_lint::{LateContext, LateLintPass};
@@ -89,14 +89,15 @@ impl<'tcx> LateLintPass<'tcx> for ArgIter {
             })
             || is_trait_impl_item(cx, hir_id)
             || matches!(tcx.hir_node(hir_id), Node::TraitItem(_))
-            || tcx.hir_attrs(HirId::make_owner(CRATE_DEF_ID)).iter().any(|attr| {
-                matches!(attr, rustc_attr_ir::Attribute::Parsed(AttributeKind::NoCore))
-            })
-            // An explicit extern crate can replace the name in the extern prelude.
-            || tcx.module_children_local(CRATE_DEF_ID).iter().any(|child| {
-                child.ident.name == sym::core
-                    && child.reexport_chain.iter().any(|reexport| matches!(reexport, Reexport::ExternCrate(_)))
-            })
+            || tcx
+                .hir_attrs(HirId::make_owner(CRATE_DEF_ID))
+                .iter()
+                .any(|attr| {
+                    matches!(
+                        attr,
+                        rustc_attr_ir::Attribute::Parsed(AttributeKind::NoCore)
+                    )
+                })
         {
             return;
         }
@@ -195,21 +196,73 @@ fn iterator_bound_edit(
             .then(|| (segment.ident.span, "IntoIterator".to_owned()));
     }
 
-    // Replacing an imported name could leave its import unused.
     let module = tcx.parent_module(owner).to_local_def_id();
-    if !segment.ident.span.edition().at_least_rust_2018()
-        || segment.ident.name != sym::Iterator
+    let children = tcx.module_children_local(module);
+    // Replacing an imported Iterator could leave the import unused.
+    if segment.ident.name != sym::Iterator
+        || children.iter().any(|child| {
+            child.ident.name == sym::Iterator && child.res.ns() == Some(Namespace::TypeNS)
+        })
+        || std::iter::once((owner, tcx.hir_node(owner)))
+            .chain(tcx.hir_parent_iter(owner))
+            .any(|(_, node)| {
+                matches!(node, Node::Block(_))
+                    || node.generics().is_some_and(|generics| {
+                        generics.params.iter().any(|param| {
+                            param.name.ident().name == sym::IntoIterator
+                                && matches!(param.kind, GenericParamKind::Type { .. })
+                        })
+                    })
+            })
         || tcx
-            .module_children_local(module)
-            .iter()
-            .any(|child| child.ident.name == sym::Iterator)
-        || tcx
-            .hir_parent_iter(owner)
-            .any(|(_, node)| matches!(node, Node::Block(_)))
+            .resolutions(())
+            .ambig_module_children
+            .get(&module)
+            .is_some_and(|children| {
+                children.iter().any(|child| {
+                    child.main.ident.name == sym::IntoIterator
+                        && child.main.res.ns() == Some(Namespace::TypeNS)
+                })
+            })
     {
         return None;
     }
-    Some((segment.ident.span, "::core::iter::IntoIterator".to_owned()))
+
+    if let Some(child) = children.iter().find(|child| {
+        child.ident.name == sym::IntoIterator && child.res.ns() == Some(Namespace::TypeNS)
+    }) {
+        return (child.res.opt_def_id() == Some(into_iterator))
+            .then(|| (segment.ident.span, "IntoIterator".to_owned()));
+    }
+
+    // The extern prelude takes precedence over the standard library prelude.
+    if tcx.features().prelude_import()
+        || tcx
+            .sess
+            .opts
+            .externs
+            .get(sym::IntoIterator.as_str())
+            .is_some()
+        || tcx.module_children_local(CRATE_DEF_ID).iter().any(|child| {
+            child.ident.name == sym::IntoIterator
+                && child
+                    .reexport_chain
+                    .iter()
+                    .any(|reexport| matches!(reexport, Reexport::ExternCrate(_)))
+        })
+        || tcx.hir_parent_id_iter(owner).any(|id| {
+            tcx.hir_attrs(id).iter().any(|attr| {
+                matches!(
+                    attr,
+                    rustc_attr_ir::Attribute::Parsed(AttributeKind::NoImplicitPrelude)
+                )
+            })
+        })
+    {
+        return None;
+    }
+
+    Some((segment.ident.span, "IntoIterator".to_owned()))
 }
 
 fn generic_is_independent(

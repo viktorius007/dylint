@@ -1,7 +1,7 @@
 // run-rustfix
 // rustfix-only-machine-applicable
 
-fn first_two(items: impl ::core::iter::IntoIterator<Item = u32>) -> (Option<u32>, Option<u32>) {
+fn first_two(items: impl IntoIterator<Item = u32>) -> (Option<u32>, Option<u32>) {
     let mut items = items.into_iter();
     (items.next(), items.next())
 }

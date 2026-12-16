@@ -5,7 +5,7 @@ fn consume(items: impl IntoIterator<Item = u32>) -> u32 {
     items.into_iter().sum()
 }
 
-fn forward(items: impl ::core::iter::IntoIterator<Item = u32>) -> u32 {
+fn forward(items: impl IntoIterator<Item = u32>) -> u32 {
     consume(items)
 }
 

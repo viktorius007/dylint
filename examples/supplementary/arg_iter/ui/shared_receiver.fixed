@@ -1,7 +1,7 @@
 // run-rustfix
 // rustfix-only-machine-applicable
 
-fn hint(items: impl ::core::iter::IntoIterator<Item = u32>) -> (usize, Option<usize>) {
+fn hint(items: impl IntoIterator<Item = u32>) -> (usize, Option<usize>) {
     let items = items.into_iter();
     items.size_hint()
 }

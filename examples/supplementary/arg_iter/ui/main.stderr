@@ -7,8 +7,8 @@ LL | fn bad<I: Iterator<Item = u32>>(iter: I) {
    = note: requested on the command line with `-D arg-iter`
 help: consider using `IntoIterator` instead of `Iterator` for parameter `I`
    |
-LL | fn bad<I: ::core::iter::IntoIterator<Item = u32>>(iter: I) {
-   |           ++++++++++++++++++
+LL | fn bad<I: IntoIterator<Item = u32>>(iter: I) {
+   |           ++++
 
 error: parameter type has `Iterator` bound
   --> $DIR/main.rs:16:77
@@ -18,8 +18,8 @@ LL | fn bad_with_type_parameter<T: std::fmt::Debug, I: Iterator<Item = T>>(iter:
    |
 help: consider using `IntoIterator` instead of `Iterator` for parameter `I`
    |
-LL | fn bad_with_type_parameter<T: std::fmt::Debug, I: ::core::iter::IntoIterator<Item = T>>(iter: I) {
-   |                                                   ++++++++++++++++++
+LL | fn bad_with_type_parameter<T: std::fmt::Debug, I: IntoIterator<Item = T>>(iter: I) {
+   |                                                   ++++
 
 error: aborting due to 2 previous errors
 

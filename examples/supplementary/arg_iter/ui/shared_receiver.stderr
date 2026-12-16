@@ -7,7 +7,7 @@ LL | fn hint(items: impl Iterator<Item = u32>) -> (usize, Option<usize>) {
    = note: requested on the command line with `-D arg-iter`
 help: consider using `IntoIterator` instead of `Iterator` for parameter `impl Iterator<Item = u32>`
    |
-LL ~ fn hint(items: impl ::core::iter::IntoIterator<Item = u32>) -> (usize, Option<usize>) {
+LL ~ fn hint(items: impl IntoIterator<Item = u32>) -> (usize, Option<usize>) {
 LL +     let items = items.into_iter();
    |
 

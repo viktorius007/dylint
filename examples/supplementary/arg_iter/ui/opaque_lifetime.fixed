@@ -1,7 +1,7 @@
 // run-rustfix
 // rustfix-only-machine-applicable
 
-fn print<'a>(items: impl ::core::iter::IntoIterator<Item = &'a str>) {
+fn print<'a>(items: impl IntoIterator<Item = &'a str>) {
     for item in items {
         println!("{item}");
     }
