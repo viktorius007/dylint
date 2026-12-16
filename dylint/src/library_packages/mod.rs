@@ -3,13 +3,17 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::{Error, Metadata, MetadataCommand, Package as MetadataPackage, TargetKind};
 use cargo_util_schemas::manifest::{StringOrVec, TomlDetailedDependency};
 use dylint_internal::{
-    cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
+    CommandExt, cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
     link::copy_library_if_changed,
     rustup::{SanitizeEnvironment, active_toolchain, parse_toolchain},
 };
 use glob::glob;
 use serde::{Deserialize, de::IntoDeserializer};
-use std::path::{Path, PathBuf, absolute};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf, absolute},
+    process::Command,
+};
 
 #[cfg(feature = "__cargo_cli")]
 #[path = "cargo_cli/mod.rs"]
@@ -499,7 +503,15 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             .current_dir(&package.root)
             .args(["--release", "--target-dir"])
             .arg(&package.target_directory);
-        if package.id.is_git() {
+        let cargo_home = home::cargo_home().and_then(|home| dunce::canonicalize(home).ok());
+        let cached_source = |path: &Path| {
+            cargo_home.as_ref().is_some_and(|home| {
+                path.starts_with(home.join("git/checkouts"))
+                    || path.starts_with(home.join("registry/src"))
+            })
+        };
+        let _lock_directory;
+        if package.id.is_git() || cached_source(&package.root) {
             // Cargo resolves build-dir independently of --target-dir. Ask Cargo to resolve
             // its configuration in the checkout, using the same target as the build so its
             // default build directory already includes the Git revision.
@@ -518,11 +530,22 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
                     .target_directory
                     .file_name()
                     .context("Library target directory has no name")?;
-                command.env(
-                    env::CARGO_BUILD_BUILD_DIR,
-                    directory.into_std_path_buf().join(package_dir),
-                );
+                let directory = directory.into_std_path_buf();
+                let normalized = directory
+                    .canonicalize()
+                    .unwrap_or_else(|_| directory.clone());
+                let build_directory = if cached_source(&normalized) {
+                    package.target_directory.clone()
+                } else {
+                    directory.join(package_dir)
+                };
+                command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
             }
+            _lock_directory = library_build_lockfile(
+                &mut command,
+                &package.root,
+                metadata.workspace_root.as_std_path(),
+            )?;
         }
         let filename = library_plain_filename(&package.lib_name);
         let manifest = package.root.join("Cargo.toml");
@@ -544,6 +567,39 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
 
     dunce::canonicalize(&path)
         .with_context(|| format!("Could not canonicalize `{}`", path.display()))
+}
+
+fn library_build_lockfile(
+    command: &mut Command,
+    package_root: &Path,
+    workspace_root: &Path,
+) -> Result<Option<tempfile::TempDir>> {
+    let output = Command::new("cargo")
+        .sanitize_environment()
+        .current_dir(package_root)
+        .arg("--version")
+        .logged_output(true)?;
+    let version = std::str::from_utf8(&output.stdout)?
+        .split_ascii_whitespace()
+        .nth(1)
+        .context("Cargo did not report a version")?;
+    if semver::Version::parse(version)? < semver::Version::new(1, 97, 0) {
+        command.arg("--locked");
+        return Ok(None);
+    }
+
+    let directory = tempfile::tempdir()?;
+    let lockfile = directory.path().join("Cargo.lock");
+    let source = workspace_root.join("Cargo.lock");
+    match std::fs::read_to_string(&source) {
+        Ok(contents) => fs_extra::file::write_all(&lockfile, &contents)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not read `{}`", source.display()));
+        }
+    }
+    command.env(env::CARGO_RESOLVER_LOCKFILE_PATH, lockfile);
+    Ok(Some(directory))
 }
 
 impl Package {

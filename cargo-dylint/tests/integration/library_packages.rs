@@ -432,8 +432,10 @@ fn libraries_dir_separates_git_revisions_inner(copy_with_dylint_link: bool) {
 #[cfg(unix)]
 #[test]
 fn git_library_lookup_accepts_a_read_only_checkout() {
-    use std::fs::{metadata, read_dir, set_permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        fs::{metadata, read_dir, set_permissions},
+        os::unix::fs::PermissionsExt,
+    };
 
     let fixture = tempdir().unwrap();
     let root = fixture.path();
@@ -444,6 +446,12 @@ fn git_library_lookup_accepts_a_read_only_checkout() {
     write(
         library.join("Cargo.toml"),
         "[package]\nname = \"read_only_lint\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    create_dir_all(library.join(".cargo")).unwrap();
+    write(
+        library.join(".cargo/config.toml"),
+        "[build]\nbuild-dir = \"scratch-build\"\n",
     )
     .unwrap();
     let revision = commit_all(&repository);
@@ -469,6 +477,8 @@ fn git_library_lookup_accepts_a_read_only_checkout() {
             .current_dir(&consumer)
             .env("CARGO_HOME", &cargo_home)
             .env(env::CARGO_TARGET_DIR, root.join("target"))
+            .env_remove(env::CARGO_BUILD_BUILD_DIR)
+            .env_remove(env::DYLINT_LIBRARIES_DIR)
             .args(["dylint", "list"]);
         command
     };
@@ -487,11 +497,21 @@ fn git_library_lookup_accepts_a_read_only_checkout() {
     let original = metadata(&checkout).unwrap().permissions();
     set_permissions(&checkout, std::fs::Permissions::from_mode(0o555)).unwrap();
     let result = list().output();
+    let build_result = list()
+        .args(["--all", "--lib-path", "missing-test-library"])
+        .output();
     set_permissions(&checkout, original).unwrap();
 
     assert_cmd::assert::OutputAssertExt::assert(result.unwrap())
         .success()
         .stdout(predicate::str::contains("read_only_lint"));
+    assert_cmd::assert::OutputAssertExt::assert(build_result.unwrap())
+        .failure()
+        .stderr(predicate::str::contains(
+            "Could not find `--path missing-test-library`",
+        ));
+    assert!(!checkout.join("Cargo.lock").exists());
+    assert!(!checkout.join("scratch-build").exists());
 }
 
 #[test]

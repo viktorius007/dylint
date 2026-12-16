@@ -1,49 +1,25 @@
-//! This module borrows an idea from [Marker]: to use `cargo fetch` to download a package into
-//! Cargo's cache. More specifically, this module creates a "dummy" project with a specified package
-//! as a dependency, and then calls `cargo fetch` to download the project's dependencies into
-//! Cargo's cache.
-//!
-//! There is a complication, however. Dylint does not require a workspace metadata entry to specify
-//! a lint library's package name. But the above idea, as applied in Marker, requires the package
-//! name.
-//!
-//! To work around this problem, this module creates a "dummy" dependency with a random name and
-//! "injects" it into each subdirectory of the relevant checkouts directory. If Cargo finds the
-//! dummy dependency in one of those subdirectories, then that subdirectory must have been updated
-//! by `cargo fetch`. On the other hand, if Cargo finds the dummy dependency in a completely new
-//! subdirectory, then that subdirectory must have been created by `cargo fetch`.
-//!
-//! [Marker]: https://github.com/rust-marker/marker
+//! Uses Cargo to fetch Git dependencies, then reads its Git database to locate the
+//! selected checkout. Cargo loads the Git source before it looks for the
+//! probe's randomly named dependency.
 
 use crate::opts;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use cargo_metadata::{Metadata, MetadataCommand};
+use cargo_metadata::Metadata;
 use cargo_util_schemas::manifest::TomlDetailedDependency;
-use dylint_internal::{CommandExt, cargo, home::cargo_home, packaging::isolate};
+use dylint_internal::{CommandExt, cargo, env, home::cargo_home};
 use semver::Version;
 use serde::Serialize;
 use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    ffi::{OsStr, OsString},
-    fs::{create_dir_all, read_dir, remove_dir_all, write},
+    fs::{create_dir, read_dir, write},
     path::{Path, PathBuf},
 };
-use tempfile::{Builder, TempDir, tempdir};
+use tempfile::tempdir;
 use url::Url;
 
 mod util;
 use util::{CanonicalUrl, short_hash};
 
 const PKG_DIR_SCHEMA_VERSION: u8 = 0;
-
-struct NamedTempDir(PathBuf);
-
-impl Drop for NamedTempDir {
-    fn drop(&mut self) {
-        remove_dir_all(&self.0).unwrap_or_default();
-    }
-}
 
 pub struct GlobalContext;
 
@@ -167,124 +143,73 @@ fn git_source_id(url: &str, details: &TomlDetailedDependency) -> Result<String> 
 }
 
 fn git_dependency_root(url: &str, details: &TomlDetailedDependency) -> Result<PathBuf> {
-    let dependency = create_dummy_dependency()?;
-    let filename = dependency
+    let package = tempdir().context("Could not create temporary directory")?;
+    let name = package
         .path()
         .file_name()
-        .ok_or_else(|| anyhow!("Could not get file name"))?;
-    let dep_name = filename.to_string_lossy();
+        .context("Could not get temporary directory name")?
+        .to_string_lossy();
+    let dependency = format!("dylint-git-probe-{}", name.trim_start_matches('.'));
+    create_dummy_package(package.path(), &dependency, details)?;
+    let output = cargo_fetch(package.path())?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success()
+            || stderr.contains(&format!("no matching package named `{dependency}` found")),
+        "Fetching Git source failed:\n{stderr}"
+    );
 
-    let package = create_dummy_package(&dep_name, details)?;
-
-    let cargo_home = cargo_home().with_context(|| "Could not determine `CARGO_HOME`")?;
+    let cargo_home = cargo_home().context("Could not determine `CARGO_HOME`")?;
     let ident = ident(url)?;
-    let checkout_path = cargo_home.join("git/checkouts").join(ident);
-
-    let mut errors = Vec::new();
-    // smoelius: It should take at most two attempts to find the git dependency root. The first
-    // attempt may fail because a new checkouts subdirectory had to be created. But the second
-    // attempt should then succeed.
-    for _ in [false, true] {
-        // smoelius: `checkout_path` might not exist, e.g., if the url has never been cloned.
-        let injected_dependencies = if checkout_path.try_exists().with_context(|| {
-            format!(
-                "Could not determine whether `{}` exists",
-                checkout_path.display()
-            )
-        })? {
-            inject_dummy_dependencies(dependency.path(), &dep_name, &checkout_path)?
-        } else {
-            BTreeMap::new()
-        };
-
-        let output = cargo_fetch(package.path())?;
-
-        // smoelius: `cargo metadata` will fail if `cargo fetch` had to create a new checkouts
-        // subdirectory.
-        let metadata = cargo_metadata(package.path()).ok();
-
-        match find_accessed_subdir(
-            &dep_name,
-            &checkout_path,
-            &injected_dependencies,
-            metadata.as_ref(),
-        ) {
-            Ok(path) => {
-                return Ok(path.to_path_buf());
-            }
-            Err(error) => {
-                let s = if output.status.success() {
-                    error.to_string()
-                } else {
-                    format!(
-                        "{:?}",
-                        Result::<PathBuf>::Err(error).with_context(|| {
-                            format!(
-                                "fetching packages failed\nstdout: {:?}\nstderr: {:?}",
-                                String::from_utf8(output.stdout).unwrap_or_default(),
-                                dummy_dependency_free_suffix(
-                                    &dep_name,
-                                    &String::from_utf8(output.stderr).unwrap_or_default()
-                                )
-                            )
-                        })
-                    )
-                };
-                errors.push(s);
-            }
+    let database = git2::Repository::open_bare(cargo_home.join("git/db").join(&ident))?;
+    // Cargo stores named branches, tags and the default branch as remote refs.
+    let reference = if let Some(branch) = &details.branch {
+        format!("refs/remotes/origin/{branch}")
+    } else if let Some(tag) = &details.tag {
+        format!("refs/remotes/origin/tags/{tag}")
+    } else if let Some(revision) = &details.rev {
+        revision.clone()
+    } else {
+        "refs/remotes/origin/HEAD".to_owned()
+    };
+    let revision = database.revparse_single(&reference)?.peel_to_commit()?.id();
+    let hex = revision.to_string();
+    let checkouts = cargo_home.join("git/checkouts").join(ident);
+    for entry in read_dir(&checkouts)? {
+        let entry = entry?;
+        let path = entry.path();
+        if hex.starts_with(&*entry.file_name().to_string_lossy())
+            && path.join(".cargo-ok").is_file()
+            && git2::Repository::open(&path)?.head()?.target() == Some(revision)
+        {
+            return Ok(path);
         }
     }
-
-    // smoelius: If we get here, it should be because `find_accessed_subdir` failed twice.
-    debug_assert!(errors.len() >= 2);
-
-    Err(anyhow!("Could not find git dependency root: {errors:#?}"))
+    bail!("Could not find Cargo's checkout of `{url}` at {revision}")
 }
 
-/// Creates a dummy dependency in a temporary directory, and returns the temporary directory if
-/// everything was successful.
-fn create_dummy_dependency() -> Result<TempDir> {
-    let tempdir = Builder::new()
-        .prefix("tmp")
-        .tempdir()
-        .with_context(|| "Could not create temporary directory")?;
-
-    cargo::init("dummy dependency")
-        .quiet(true)
-        .stable(true)
-        .build()
-        .current_dir(&tempdir)
-        .args(["--lib", "--vcs=none"])
-        .success()?;
-
-    isolate(tempdir.path())?;
-
-    Ok(tempdir)
-}
-
-/// Creates a dummy package in a temporary directory, and returns the temporary directory if
-/// everything was successful.
-fn create_dummy_package(dep_name: &str, details: &TomlDetailedDependency) -> Result<TempDir> {
-    let tempdir = tempdir().with_context(|| "Could not create temporary directory")?;
-
-    let manifest_contents = manifest_contents(dep_name, details)?;
-    let manifest_path = tempdir.path().join("Cargo.toml");
+fn create_dummy_package(
+    path: &Path,
+    dependency: &str,
+    details: &TomlDetailedDependency,
+) -> Result<()> {
+    let manifest_contents = manifest_contents(dependency, details)?;
+    let manifest_path = path.join("Cargo.toml");
     write(&manifest_path, manifest_contents)
         .with_context(|| format!("Could not write to `{}`", manifest_path.display()))?;
 
-    let src_path = tempdir.path().join("src");
+    let src_path = path.join("src");
 
-    create_dir_all(&src_path)
-        .with_context(|| format!("`create_dir_all` failed for `{}`", src_path.display()))?;
+    create_dir(&src_path).with_context(|| format!("Could not create `{}`", src_path.display()))?;
 
     let main_rs_path = src_path.join("main.rs");
     write(&main_rs_path, "fn main() {}")
         .with_context(|| format!("Could not write to `{}`", main_rs_path.display()))?;
 
-    Ok(tempdir)
+    Ok(())
 }
 
-fn manifest_contents(dep_name: &str, details: &TomlDetailedDependency) -> Result<String> {
+fn manifest_contents(dependency: &str, details: &TomlDetailedDependency) -> Result<String> {
     let details = toml::to_string(details)?;
 
     Ok(format!(
@@ -295,7 +220,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[dependencies.{dep_name}]
+[workspace]
+
+[dependencies.{dependency}]
 {details}
 "#
     ))
@@ -320,30 +247,12 @@ fn ident(url: &str) -> Result<String> {
     Ok(format!("{ident}-{}", short_hash(&canonical_url)))
 }
 
-fn inject_dummy_dependencies(
-    dep_path: &Path,
-    dep_name: &str,
-    checkout_path: &Path,
-) -> Result<BTreeMap<OsString, NamedTempDir>> {
-    let mut injected_dependencies = BTreeMap::new();
-    #[cfg_attr(dylint_lib = "general", allow(non_local_effect_before_unhandled_error))]
-    for_each_subdir(checkout_path, |subdir, path| {
-        injected_dependencies.insert(subdir.to_owned(), NamedTempDir(path.join(dep_name)));
-        fs_extra::dir::copy(dep_path, path, &fs_extra::dir::CopyOptions::default())?;
-        Ok(())
-    })?;
-    Ok(injected_dependencies)
-}
-
 fn cargo_fetch(path: &Path) -> Result<std::process::Output> {
-    // smoelius: `cargo fetch` could fail, e.g., if a new checkouts subdirectory had to be created.
-    // But the command should still be executed.
-    // smoelius: Since stdout and stderr are captured, there is no need to use `.quiet(true)`.
-    // smoelius: We still want to hide the "Fetching ..." message, though.
     cargo::fetch("dummy package")
         .quiet(cargo::Quiet::MESSAGE)
         .stable(true)
         .build()
+        .env(env::CARGO_RESOLVER_LOCKFILE_PATH, path.join("Cargo.lock"))
         .args([
             "--manifest-path",
             &path.join("Cargo.toml").to_string_lossy(),
@@ -351,105 +260,6 @@ fn cargo_fetch(path: &Path) -> Result<std::process::Output> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .logged_output(false)
-}
-
-fn cargo_metadata(path: &Path) -> Result<Metadata> {
-    MetadataCommand::new()
-        .cargo_path(cargo::stable_cargo_path())
-        .current_dir(path)
-        .exec()
-        .map_err(Into::into)
-}
-
-fn find_accessed_subdir<'a>(
-    dep_name: &str,
-    checkout_path: &Path,
-    injected_dependencies: &BTreeMap<OsString, NamedTempDir>,
-    metadata: Option<&'a Metadata>,
-) -> Result<Cow<'a, Path>> {
-    let mut accessed = metadata
-        .map_or::<&[_], _>(&[], |metadata| &metadata.packages)
-        .iter()
-        .map(|package| {
-            if package.name.as_str() == dep_name {
-                let parent = package
-                    .manifest_path
-                    .parent()
-                    .ok_or_else(|| anyhow!("Could not get parent directory"))?;
-                let grandparent = parent
-                    .parent()
-                    .ok_or_else(|| anyhow!("Could not get grandparent directory"))?;
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "{}:{:?}: accessed: {grandparent:?}",
-                    std::process::id(),
-                    std::thread::current().id()
-                );
-                Ok(Some(Cow::Borrowed(grandparent.as_std_path())))
-            } else {
-                Ok(None)
-            }
-        })
-        .filter_map(Result::transpose)
-        .collect::<Result<Vec<_>>>()?;
-
-    // smoelius: If no subdirectories were accessed, then some checkouts subdirectory should have
-    // been created.
-    if accessed.is_empty() {
-        for_each_subdir(checkout_path, |subdir, path| {
-            if injected_dependencies.get(subdir).is_none() {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "{}:{:?}: pushing `{}`",
-                    std::process::id(),
-                    std::thread::current().id(),
-                    path.display()
-                );
-                accessed.push(Cow::Owned(path.to_path_buf()));
-            }
-            Ok(())
-        })?;
-    }
-
-    ensure!(
-        accessed.len() <= 1,
-        "Multiple subdirectories were accessed: {accessed:#?}"
-    );
-
-    accessed
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("Could not determine accessed subdirectory"))
-}
-
-fn for_each_subdir(
-    checkout_path: &Path,
-    mut f: impl FnMut(&OsStr, &Path) -> Result<()>,
-) -> Result<()> {
-    for entry in read_dir(checkout_path)
-        .with_context(|| format!("`read_dir` failed for `{}`", checkout_path.display()))?
-    {
-        let entry = entry
-            .with_context(|| format!("`read_dir` failed for `{}`", checkout_path.display()))?;
-        let file_name = entry.file_name();
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        f(&file_name, &path)?;
-    }
-    Ok(())
-}
-
-fn dummy_dependency_free_suffix(dep_name: &str, s: &str) -> String {
-    // smoelius: The `{..}` are a hack to prevent triggering `misleading_variable_name`.
-    let lines = { s.split_inclusive('\n') };
-    if let Some(i) = lines.clone().rev().position(|line| line.contains(dep_name)) {
-        let n = lines.clone().count();
-        lines.skip(n - i).collect()
-    } else {
-        s.to_owned()
-    }
 }
 
 #[cfg(test)]

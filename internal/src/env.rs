@@ -18,6 +18,7 @@ declare_const!(CARGO_INCREMENTAL);
 declare_const!(CARGO_MANIFEST_DIR);
 declare_const!(CARGO_PKG_NAME);
 declare_const!(CARGO_PRIMARY_PACKAGE);
+declare_const!(CARGO_RESOLVER_LOCKFILE_PATH);
 declare_const!(CARGO_TARGET_DIR);
 declare_const!(CARGO_TERM_COLOR);
 declare_const!(CI);
