@@ -295,6 +295,22 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
         let edits: Vec<_> = violations
             .iter()
             .map(|violation| {
+                // A macro may preserve the root hygiene of an item supplied as an
+                // argument. Its span is still inside the invocation's delimiters.
+                if [
+                    (violation.id_first_item, violation.span_first_item),
+                    (violation.id_second_item, violation.span_second_item),
+                ]
+                .into_iter()
+                .any(|(id, span)| {
+                    !span.from_expansion()
+                        && matches!(
+                            cx.tcx.expn_that_defined(id.to_def_id()).expn_data().kind,
+                            ExpnKind::Macro(MacroKind::Bang, _)
+                        )
+                }) {
+                    return None;
+                }
                 let peers = match violation.move_kind {
                     MoveKind::FunctionWithinImpl => &functions,
                     MoveKind::FunctionInModule | MoveKind::ImplBlock => &unit_spans,
@@ -512,7 +528,11 @@ impl NonTopologicallySortedFunctions {
                 if span_a.source_callsite().lo() >= span_b.source_callsite().hi() {
                     let name_a = cx.tcx.def_path_str(a.to_def_id());
                     let name_b = cx.tcx.def_path_str(b.to_def_id());
-                    let id_second_item = if within_unit { b } else { unit_b };
+                    let (id_first_item, id_second_item) = if within_unit {
+                        (a, b)
+                    } else {
+                        (unit_a, unit_b)
+                    };
                     let move_kind = if unit_b == b {
                         MoveKind::FunctionInModule
                     } else if within_unit {
@@ -523,6 +543,7 @@ impl NonTopologicallySortedFunctions {
                     let violation = Violation {
                         span_first_item: *span_a,
                         span_second_item: *span_b,
+                        id_first_item,
                         id_second_item,
                         path_second_item: cx.tcx.def_path_str(id_second_item.to_def_id()),
                         name_first_fn: name_a,
@@ -1027,6 +1048,7 @@ enum MoveKind {
 struct Violation {
     name_first_fn: String,
     name_second_fn: String,
+    id_first_item: LocalDefId,
     id_second_item: LocalDefId,
     path_second_item: String,
     span_first_item: Span,

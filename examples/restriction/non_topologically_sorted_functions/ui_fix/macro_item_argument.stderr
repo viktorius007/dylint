@@ -1,0 +1,17 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/macro_item_argument.rs:14:1
+   |
+LL | fn callee() {}
+   | ^^^^^^^^^^^^^^ function `callee` should be defined after `caller`
+   |
+   = help: move callee's definition to later in the module
+   = help: move this item by hand
+note: `callee` is called from `caller` here
+  --> $DIR/macro_item_argument.rs:18:9
+   |
+LL |         callee();
+   |         ^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+
+warning: 1 warning emitted
+
