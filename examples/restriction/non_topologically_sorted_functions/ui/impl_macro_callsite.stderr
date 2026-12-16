@@ -7,7 +7,6 @@ LL | fn advance_chars() {}
    | ^^^^^^^^^^^^^^^^^^^^^ function `advance_chars` should be defined after `Calculator::offset_from_line_column`
    |
    = help: move advance_chars's definition to later in the module
-   = help: move this item by hand
 note: `advance_chars` is called from `Calculator::offset_from_line_column` here
   --> $DIR/impl_macro_callsite.rs:5:17
    |
@@ -17,6 +16,13 @@ LL |                 advance_chars();
 LL | define_caller!();
    | ---------------- in this macro invocation
    = note: `#[warn(non_topologically_sorted_functions)]` on by default
+help: move the item after its predecessor
+   |
+LL | struct Calculator;
+LL |
+LL ~ define_caller!();
+LL + fn advance_chars() {}
+   |
 
 warning: 1 warning emitted
 

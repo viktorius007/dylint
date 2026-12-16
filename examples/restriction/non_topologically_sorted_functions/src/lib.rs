@@ -25,7 +25,10 @@ use rustc_hir::{
 };
 use rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
-use rustc_span::{BytePos, SourceFile, Span};
+use rustc_span::{
+    BytePos, SourceFile, Span,
+    hygiene::{ExpnKind, MacroKind},
+};
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
@@ -292,11 +295,16 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
         let edits: Vec<_> = violations
             .iter()
             .map(|violation| {
+                let peers = match violation.move_kind {
+                    MoveKind::FunctionWithinImpl => &functions,
+                    MoveKind::FunctionInModule | MoveKind::ImplBlock => &unit_spans,
+                };
                 self.move_item(
                     cx,
                     violation.span_second_item,
                     violation.span_first_item,
                     &macro_definitions,
+                    peers,
                 )
             })
             .collect();
@@ -568,16 +576,45 @@ impl NonTopologicallySortedFunctions {
             .then(a.name_first_fn.cmp(&b.name_first_fn))
     }
 
+    fn insertion_anchor(after: Span, peers: &HashMap<LocalDefId, Span>) -> Option<Span> {
+        if !after.from_expansion() {
+            return Some(after);
+        }
+
+        let mut expanded = after;
+        let call_site = loop {
+            let expansion = expanded.ctxt().outer_expn_data();
+            if !expansion.call_site.from_expansion() {
+                if !matches!(expansion.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
+                    return None;
+                }
+                break expansion.call_site;
+            }
+            expanded = expansion.call_site;
+        };
+        // An item can follow the entire invocation. It cannot be inserted between the
+        // generated peers if the invocation emits multiple units at this scope.
+        let mut generated = peers
+            .values()
+            .map(|span| span.source_callsite())
+            .filter(|span| span.lo() < call_site.hi() && call_site.lo() < span.hi());
+        generated.nth(1).is_none().then_some(call_site)
+    }
+
     fn move_item(
         &self,
         cx: &LateContext<'_>,
         item: Span,
         after: Span,
         macro_definitions: &[Span],
+        peers: &HashMap<LocalDefId, Span>,
     ) -> Option<(Span, Span, String)> {
-        if item.from_expansion()
-            || after.from_expansion()
-            || item.ctxt() != after.ctxt()
+        if item.from_expansion() {
+            return None;
+        }
+        let follows_macro = after.from_expansion();
+        let after = Self::insertion_anchor(after, peers)?;
+        if item.ctxt() != after.ctxt()
             || self
                 .shared_item_spans
                 .iter()
@@ -595,7 +632,29 @@ impl NonTopologicallySortedFunctions {
         let lo = Self::leading_trivia(source, offset(item.lo()))?;
         let start = Self::line_start(source, lo).unwrap_or(lo);
         let end = Self::line_end(source, offset(item.hi()))?;
-        let destination = Self::line_end(source, offset(after.hi()))?;
+        let mut anchor_end = offset(after.hi());
+        if follows_macro {
+            // An expansion call site excludes the item's semicolon. Comments may
+            // separate the closing delimiter from that semicolon.
+            let mut trivia = 0;
+            for token in tokenize(source.get(anchor_end..)?, FrontmatterAllowed::No) {
+                match token.kind {
+                    TokenKind::Whitespace
+                    | TokenKind::LineComment { doc_style: None }
+                    | TokenKind::BlockComment {
+                        doc_style: None, ..
+                    } => {
+                        trivia += token.len as usize;
+                    }
+                    TokenKind::Semi => {
+                        anchor_end += trivia + token.len as usize;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let destination = Self::line_end(source, anchor_end)?;
         if end > offset(after.lo())
             || end >= destination
             || macro_definitions

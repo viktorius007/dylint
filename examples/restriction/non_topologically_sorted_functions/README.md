@@ -37,8 +37,10 @@ fn bar() {}
 
 Run `cargo dylint --fix --lib non_topologically_sorted_functions` to apply the
 available moves for functions, methods, and whole impl blocks. The fix carries
-the item's attributes and attached comments. It can move items past derived
-impls and can carry ordinary macro invocations with the item.
+the item's attributes and attached comments. A move can cross derived impls
+and carry ordinary macro invocations with the item. When an invocation
+generates a single function or impl at the relevant scope, the move can use
+the end of the invocation as its destination.
 
 Run the lint again after applying fixes. A move can expose a new ordering
 violation, so even one initial finding can take several runs to clear.
