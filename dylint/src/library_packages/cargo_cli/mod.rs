@@ -76,6 +76,10 @@ impl PackageId {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub(super) const fn is_git(&self) -> bool {
+        !self.source_id.is_empty()
+    }
 }
 
 pub fn pkg_dir(

@@ -504,23 +504,33 @@ fn git_library_build_units_follow_the_revision() {
         select(revision);
         // Resolve both checkouts before compiling so the second checkout's sources
         // are older than the first build's dep-info.
-        command().assert().success();
+        command()
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("revision_lint"));
         revision
     });
 
-    let expected_diagnostics = [
-        "Could not find `--path missing-test-library`",
-        "error[E0425]: cannot find function `second` in crate `revision_facts`",
-    ];
-    for (revision, diagnostic) in revisions.into_iter().zip(expected_diagnostics) {
+    for (revision, fresh) in [
+        (revisions[0], false),
+        (revisions[1], false),
+        (revisions[1], true),
+    ] {
         select(revision);
         // A missing explicit library stops resolution after the Git build. The
         // fixture needs neither a compiler driver nor registry dependencies.
-        command()
+        let assert = command()
             .args(["--all", "--lib-path", "missing-test-library"])
             .assert()
             .failure()
-            .stderr(predicate::str::contains(diagnostic));
+            .stderr(predicate::str::contains(
+                "Could not find `--path missing-test-library`",
+            ));
+        if fresh {
+            assert.stderr(predicate::str::contains("Compiling").not());
+        } else {
+            assert.stderr(predicate::str::contains("Compiling revision_facts"));
+        }
     }
 }
 

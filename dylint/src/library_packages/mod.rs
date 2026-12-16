@@ -499,6 +499,31 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             .current_dir(&package.root)
             .args(["--release", "--target-dir"])
             .arg(&package.target_directory);
+        if package.id.is_git() {
+            // Cargo resolves build-dir independently of --target-dir. Ask Cargo to resolve
+            // its configuration in the checkout, using the same target as the build so its
+            // default build directory already includes the Git revision.
+            let metadata = MetadataCommand::new()
+                .cargo_path("cargo")
+                .sanitize_environment()
+                .current_dir(&package.root)
+                .env(env::CARGO_TARGET_DIR, &package.target_directory)
+                .no_deps()
+                .exec()?;
+            if let Some(directory) = metadata
+                .build_directory
+                .filter(|directory| *directory != metadata.target_directory)
+            {
+                let package_dir = package
+                    .target_directory
+                    .file_name()
+                    .context("Library target directory has no name")?;
+                command.env(
+                    env::CARGO_BUILD_BUILD_DIR,
+                    directory.into_std_path_buf().join(package_dir),
+                );
+            }
+        }
         let filename = library_plain_filename(&package.lib_name);
         let manifest = package.root.join("Cargo.toml");
         let host = parse_toolchain(&package.toolchain).map(|(_, target)| target);
