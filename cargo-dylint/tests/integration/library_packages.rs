@@ -620,6 +620,36 @@ fn git_library_build_units_follow_the_revision() {
 }
 
 #[test]
+fn git_library_ruling_old_cargo_builds_without_a_current_lockfile() {
+    for lock in [None, Some("version = 4\n")] {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path();
+        let repo = ruling_library(root, "old_lint", "", "");
+        let library = repo.workdir().unwrap();
+        write(
+            library.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.95.0\"\n",
+        )
+        .unwrap();
+        if let Some(lock) = lock {
+            write(library.join("Cargo.lock"), lock).unwrap();
+        }
+        let revision = commit_all(&repo);
+        ruling_consumer(root, library, &format!("rev = \"{revision}\""));
+        ruling_command(root).assert().success();
+        let checkout_lock = ruling_checkout(root).join("Cargo.lock");
+        #[cfg(unix)]
+        if lock.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&checkout_lock, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+        }
+        assert_ruling_library_build(ruling_command(root));
+        assert_eq!(read_to_string(checkout_lock).ok().as_deref(), lock);
+    }
+}
+
+#[test]
 fn git_library_ruling_stable_lookup_accepts_a_nightly_manifest() {
     let fixture = tempdir().unwrap();
     let root = fixture.path();
@@ -647,6 +677,67 @@ fn git_library_ruling_stable_lookup_accepts_a_nightly_manifest() {
             .success()
             .stdout(predicate::str::contains("nightly_lint"));
     }
+}
+
+#[test]
+fn git_library_ruling_uses_the_configured_lockfile() {
+    ruling_check_dependency_selection(true);
+}
+
+#[test]
+fn git_library_ruling_keeps_the_resolved_git_dependency() {
+    ruling_check_dependency_selection(false);
+}
+
+fn ruling_check_dependency_selection(configured_lockfile: bool) {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let dependency = git2::Repository::init(root.join("dependency")).unwrap();
+    let dep = dependency.workdir().unwrap();
+    create_dir_all(dep.join("src")).unwrap();
+    write(
+        dep.join("Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    write(dep.join("src/lib.rs"), "pub fn first() {}").unwrap();
+    let first = commit_all(&dependency);
+    let url = url::Url::from_directory_path(dep).unwrap();
+    let repo = ruling_library(
+        root,
+        "pinned_lint",
+        &format!("[dependencies]\ndep = {{ git = {:?} }}", url.as_str()),
+        "pub fn check() { dep::first(); }",
+    );
+    let library = repo.workdir().unwrap();
+    if configured_lockfile {
+        let lock_root = root.join("configured");
+        create_dir_all(&lock_root).unwrap();
+        let config_dir = library.join(".cargo");
+        create_dir_all(&config_dir).unwrap();
+        let lock = lock_root.join("Cargo.lock");
+        write(
+            config_dir.join("config.toml"),
+            format!("[resolver]\nlockfile-path = {:?}\n", lock.to_str().unwrap()),
+        )
+        .unwrap();
+        std::process::Command::new(env!("CARGO"))
+            .current_dir(library)
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .arg("generate-lockfile")
+            .success()
+            .unwrap();
+        assert!(read_to_string(&lock).unwrap().contains(&first.to_string()));
+    }
+    let revision = commit_all(&repo);
+    ruling_consumer(root, library, &format!("rev = \"{revision}\""));
+    if !configured_lockfile {
+        assert_ruling_library_build(ruling_command(root));
+    }
+    write(dep.join("src/lib.rs"), "pub fn second() {}").unwrap();
+    commit_all(&dependency);
+    assert_ruling_library_build(ruling_command(root));
+    assert!(!ruling_checkout(root).join("Cargo.lock").exists());
 }
 
 #[test]
@@ -819,6 +910,16 @@ fn ruling_command(root: &Path) -> assert_cmd::Command {
         .env_remove(env::DYLINT_LIBRARIES_DIR)
         .args(["dylint", "list"]);
     command
+}
+
+fn assert_ruling_library_build(mut command: assert_cmd::Command) {
+    command
+        .args(["--all", "--lib-path", "missing-test-library"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Could not find `--path missing-test-library`",
+        ));
 }
 
 fn commit_all(repository: &git2::Repository) -> git2::Oid {

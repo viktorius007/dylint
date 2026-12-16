@@ -3,16 +3,15 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::{Error, Metadata, MetadataCommand, Package as MetadataPackage, TargetKind};
 use cargo_util_schemas::manifest::{StringOrVec, TomlDetailedDependency};
 use dylint_internal::{
-    CommandExt, cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
+    cargo, config, env, home, library_path_with_toolchain, library_plain_filename,
     link::copy_library_if_changed,
     rustup::{SanitizeEnvironment, active_toolchain, parse_toolchain},
 };
 use glob::glob;
 use serde::{Deserialize, de::IntoDeserializer};
 use std::{
-    io::ErrorKind,
+    fs,
     path::{Path, PathBuf, absolute},
-    process::Command,
 };
 
 #[cfg(feature = "__cargo_cli")]
@@ -504,20 +503,18 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             .args(["--release", "--target-dir"])
             .arg(&package.target_directory);
         let cargo_home = home::cargo_home().and_then(|home| dunce::canonicalize(home).ok());
-        let cached_source = |path: &Path| {
-            cargo_home.as_ref().is_some_and(|home| {
-                path.starts_with(home.join("git/checkouts"))
-                    || path.starts_with(home.join("registry/src"))
-            })
-        };
-        let lock_directory = if package.id.is_git() || cached_source(&package.root) {
-            // Cargo resolves build-dir independently of --target-dir. Ask Cargo to resolve
-            // its configuration in the checkout, using the same target as the build so its
-            // default build directory already includes the Git revision.
+        let cache_root = cargo_home
+            .as_deref()
+            .and_then(|home| cached_package_root(home, &package.root));
+        let manifest = if let (Some(home), Some(cache_root)) = (&cargo_home, cache_root) {
+            // Keep Cargo's configuration and toolchain discovery in the original working
+            // directory, even though its manifest and default lockfile live in a private copy.
+            command.env(env::CARGO_HOME, home);
             let metadata = MetadataCommand::new()
                 .cargo_path("cargo")
                 .sanitize_environment()
                 .current_dir(&package.root)
+                .env(env::CARGO_HOME, home)
                 .env(env::CARGO_TARGET_DIR, &package.target_directory)
                 .no_deps()
                 .exec()?;
@@ -532,23 +529,28 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
                 let directory = directory.into_std_path_buf();
                 let normalized =
                     dunce::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
-                let build_directory = if cached_source(&normalized) {
+                let build_directory = if cached_package_root(home, &normalized).is_some() {
                     package.target_directory.clone()
                 } else {
                     directory.join(package_dir)
                 };
                 command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
             }
-            library_build_lockfile(
-                &mut command,
-                &package.root,
-                metadata.workspace_root.as_std_path(),
-            )?
+            let root = library_build_source(&cache_root, &package.target_directory)?;
+            let manifest = root
+                .join(package.root.strip_prefix(cache_root)?)
+                .join("Cargo.toml");
+            command.arg("--manifest-path").arg(&manifest);
+            manifest
         } else {
-            None
+            ensure!(
+                !package.id.is_git(),
+                "Could not find the Cargo checkout containing `{}`",
+                package.root.display()
+            );
+            package.root.join("Cargo.toml")
         };
         let filename = library_plain_filename(&package.lib_name);
-        let manifest = package.root.join("Cargo.toml");
         let host = parse_toolchain(&package.toolchain).map(|(_, target)| target);
         let plain_path = cargo::artifact_path(
             cargo::build_artifacts(&mut command, opts.quiet)?
@@ -562,7 +564,6 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             host.as_deref(),
             &package.lib_name,
         )?;
-        drop(lock_directory);
         copy_library_if_changed(&plain_path, &path)?;
     }
 
@@ -570,37 +571,83 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
         .with_context(|| format!("Could not canonicalize `{}`", path.display()))
 }
 
-fn library_build_lockfile(
-    command: &mut Command,
-    package_root: &Path,
-    workspace_root: &Path,
-) -> Result<Option<tempfile::TempDir>> {
-    let output = Command::new("cargo")
-        .sanitize_environment()
-        .current_dir(package_root)
-        .arg("--version")
-        .logged_output(true)?;
-    let version = std::str::from_utf8(&output.stdout)?
-        .split_ascii_whitespace()
-        .nth(1)
-        .context("Cargo did not report a version")?;
-    if semver::Version::parse(version)? < semver::Version::new(1, 97, 0) {
-        command.arg("--locked");
-        return Ok(None);
+fn cached_package_root(cargo_home: &Path, path: &Path) -> Option<PathBuf> {
+    ["git/checkouts", "registry/src"]
+        .into_iter()
+        .find_map(|cache| {
+            let cache = cargo_home.join(cache);
+            path.ancestors()
+                .find(|root| root.parent().and_then(Path::parent) == Some(cache.as_path()))
+                .map(Path::to_owned)
+        })
+}
+
+fn library_build_source(source: &Path, target_directory: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(target_directory)?;
+    let target_directory = dunce::canonicalize(target_directory)?;
+    let destination = target_directory.join("source");
+    if destination.is_dir() {
+        return Ok(destination);
     }
 
-    let directory = tempfile::tempdir()?;
-    let lockfile = directory.path().join("Cargo.lock");
-    let source = workspace_root.join("Cargo.lock");
-    match std::fs::read_to_string(&source) {
-        Ok(contents) => fs_extra::file::write_all(&lockfile, &contents)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+    // Keep the copied sources and Cargo.lock at stable paths for subsequent builds.
+    // A second process can build the same revision as soon as either copy is complete.
+    let staging = tempfile::tempdir_in(&target_directory)?;
+    copy_library_source(source, staging.path(), &target_directory)
+        .with_context(|| format!("Could not copy library sources from `{}`", source.display()))?;
+    match fs::rename(staging.path(), &destination) {
+        Ok(()) => {}
+        Err(_) if destination.is_dir() => {}
         Err(error) => {
-            return Err(error).with_context(|| format!("Could not read `{}`", source.display()));
+            return Err(error).with_context(|| {
+                format!(
+                    "Could not install library sources at `{}`",
+                    destination.display()
+                )
+            });
         }
     }
-    command.env(env::CARGO_RESOLVER_LOCKFILE_PATH, lockfile);
-    Ok(Some(directory))
+    Ok(destination)
+}
+
+fn copy_library_source(from: &Path, to: &Path, target: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let from = entry.path();
+        if from == target {
+            continue;
+        }
+        let to = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(&to)?;
+            copy_library_source(&from, &to, target)?;
+        } else if entry.file_name() == "Cargo.lock" {
+            // Cargo must be able to update a read-only lockfile or one linked outside the copy.
+            match fs::read(&from) {
+                Ok(contents) => fs::write(to, contents)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && kind.is_symlink() => {
+                }
+                Err(error) => return Err(error),
+            }
+        } else if kind.is_symlink() {
+            let link = fs::read_link(&from)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link, to)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::{fs, fs::FileTypeExt};
+                if kind.is_symlink_dir() {
+                    fs::symlink_dir(link, to)?;
+                } else {
+                    fs::symlink_file(link, to)?;
+                }
+            }
+        } else {
+            fs::copy(from, to)?;
+        }
+    }
+    Ok(())
 }
 
 impl Package {
