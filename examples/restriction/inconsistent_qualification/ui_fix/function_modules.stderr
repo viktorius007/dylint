@@ -12,7 +12,8 @@ LL |     use std::fs::metadata;
    = note: requested on the command line with `-D inconsistent-qualification`
 help: call the functions through their module
    |
-LL ~ 
+LL ~     use std::fs;
+LL |
 LL |     pub fn run() {
 LL ~         let permissions = fs::metadata("source").unwrap().permissions();
 LL |         fs::create_dir_all("directory").unwrap();
@@ -34,7 +35,8 @@ LL |     use std::fs::metadata;
    |     ^^^^^^^^^^^^^^^^^^^^^^
 help: call the functions through their module
    |
-LL ~ 
+LL ~     use std::fs;
+LL |
 LL |     pub fn run() {
 LL ~         let permissions = fs::metadata("source").unwrap().permissions();
 LL |         fs::create_dir_all("directory").unwrap();
@@ -56,7 +58,8 @@ LL |     use std::fs::metadata;
    |     ^^^^^^^^^^^^^^^^^^^^^^
 help: call the functions through their module
    |
-LL ~ 
+LL ~     use std::fs;
+LL |
 LL |     pub fn run() {
 LL ~         let permissions = fs::metadata("source").unwrap().permissions();
 LL |         fs::create_dir_all("directory").unwrap();
@@ -160,7 +163,7 @@ LL |     use std::path::PathBuf;
    |     ^^^^^^^^^^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~     use std::path::{PathBuf, Path};
+LL ~     use std::path::{Path, PathBuf};
 LL |
 LL |     pub fn run() {
 LL |         let _: PathBuf = "one".into();

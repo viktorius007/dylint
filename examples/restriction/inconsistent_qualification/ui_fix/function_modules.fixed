@@ -3,6 +3,7 @@
 
 mod imported {
     use std::fs;
+
     pub fn run() {
         let permissions = fs::metadata("source").unwrap().permissions();
         fs::create_dir_all("directory").unwrap();
@@ -32,7 +33,7 @@ mod grouped {
 }
 
 mod structs {
-    use std::path::{PathBuf, Path};
+    use std::path::{Path, PathBuf};
 
     pub fn run() {
         let _: PathBuf = "one".into();

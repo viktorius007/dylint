@@ -43,7 +43,7 @@ LL |     use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
    |                     ^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~     use std::path::{Path, MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+LL ~     use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path};
 LL |
 LL |     pub fn check() {
 LL ~         let _: &Path = "one".as_ref();
@@ -63,7 +63,7 @@ LL |     use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
    |                     ^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~     use std::path::{Path, MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+LL ~     use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path};
 LL |
 LL |     pub fn check() {
 LL ~         let _: &Path = "one".as_ref();

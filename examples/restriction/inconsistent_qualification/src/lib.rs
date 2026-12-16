@@ -26,7 +26,7 @@ use rustc_hir::{
     Block, ExprKind, HirId, Item, ItemKind, Node, OwnerNode, Pat, PatKind, Path, PathSegment,
     StmtKind, UseKind, UsePath, UseTree,
     def::{DefKind, Namespace, Res},
-    def_id::{CRATE_DEF_ID, DefId, LocalModId},
+    def_id::{CRATE_DEF_ID, DefId, LocalDefId, LocalModId},
     intravisit::{Visitor, walk_item},
 };
 use rustc_lint::{
@@ -41,6 +41,7 @@ use rustc_span::{
     symbol::kw,
 };
 use std::{
+    cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
@@ -72,8 +73,11 @@ dylint_linting::declare_lint! {
     /// ### What it does
     ///
     /// Checks paths where imports and qualified uses are mixed for items from the
-    /// same module. Use a parent module for function calls and import other items
-    /// directly.
+    /// same module. Functions are called through their parent module, as in
+    /// `env::var("LD_PRELOAD")` with `use std::env;`. Other items are imported
+    /// by their full path and used by their short name, as in
+    /// `VarError::NotPresent` with `use std::env::VarError;`.
+    /// A file that follows both conventions produces no finding.
     ///
     /// ### Why is this bad?
     ///
@@ -114,16 +118,17 @@ dylint_linting::declare_lint! {
     /// }
     /// ```
     ///
-    /// Instead, either use:
+    /// The lint leaves this file alone because it follows both conventions.
     ///
     /// ```rust
     /// use std::env::{self, VarError};
+    ///
     /// fn main() {
     ///     assert_eq!(env::var("LD_PRELOAD"), Err(VarError::NotPresent));
     /// }
     /// ```
     ///
-    /// Or use:
+    /// Separate imports have the same result.
     ///
     /// ```rust
     /// use std::env;
@@ -775,7 +780,7 @@ fn function_import_edits(
                     .prefix
                     .span
                     .with_hi(binding.span.hi().max(leaf.prefix.span.hi()));
-                remaining.push(map.span_to_snippet(leaf_span).ok()?);
+                remaining.push(normalize_use_leaf(&map.span_to_snippet(leaf_span).ok()?));
             }
         }
         if bindings.len() == previous {
@@ -786,9 +791,10 @@ fn function_import_edits(
             return None;
         }
         if !imported {
-            remaining.insert(0, "self".to_owned());
+            remaining.push("self".to_owned());
             imported = true;
         }
+        remaining.sort_by(|left, right| compare_use_paths(left, right));
         let replacement = match remaining.as_slice() {
             [] => {
                 let next = map.next_point(item.span);
@@ -799,11 +805,19 @@ fn function_import_edits(
                 {
                     return None;
                 }
-                let lo = item.span.lo() - BytePos(u32::try_from(indent.len()).ok()?);
-                edits.push((item.span.with_lo(lo).with_hi(next.hi()), String::new()));
+                // Consume the newline before the import, leaving its trailing spacing intact.
+                let lo = item.span.lo() - BytePos(u32::try_from(indent.len() + 1).ok()?);
+                edits.push((item.span.with_lo(lo), String::new()));
                 continue;
             }
             [only] if only == "self" => format!("use {};", rooted_module_path(cx, source)?),
+            [only] if only.starts_with("self as ") => {
+                format!(
+                    "use {}{};",
+                    rooted_module_path(cx, source)?,
+                    &only["self".len()..]
+                )
+            }
             [only] => format!("use {}::{only};", rooted_module_path(cx, source)?),
             _ => format!(
                 "use {}::{{{}}};",
@@ -1093,7 +1107,10 @@ fn additional_import(
 
     let prefix = rooted_module_path(cx, source_module)?;
     if let Some(destination) = import_span
-        && (destination.is_empty()
+        && let Ok(original) = source_map.span_to_snippet(destination)
+        && !original.contains("//")
+        && !original.contains("/*")
+        && (original.starts_with('{')
             || !qualifier_is_imported(tcx, module, &scopes, first.ident.name))
         && matching_source(cx, destination, edit_span)
     {
@@ -1173,12 +1190,8 @@ fn import_destination(
         let mut last = first.span;
         let mut before = None;
         for item in std::iter::once(first).chain(imports) {
-            if source_map
-                .span_to_snippet(item.span)
-                .ok()?
-                .trim_end_matches(';')
-                > statement.trim_end_matches(';')
-            {
+            let existing = source_map.span_to_snippet(item.span).ok()?;
+            if compare_use_statements(&existing, statement).is_gt() {
                 before = Some(item.span.shrink_to_lo());
                 break;
             }
@@ -1296,6 +1309,127 @@ fn single_import_span(tree: &UseTree<'_>, source_module: DefId) -> Option<Span> 
     )
 }
 
+fn simple_import_group_span(
+    cx: &LateContext<'_>,
+    tree: &UseTree<'_>,
+    items: &[(UseTree<'_>, HirId, LocalDefId)],
+) -> Option<Span> {
+    let map = cx.sess().source_map();
+    if !items.iter().all(|(leaf, ..)| {
+        matches!(leaf.kind, UseKind::Single(_)) && leaf.prefix.segments.len() == 1
+    }) {
+        return None;
+    }
+    let (last, ..) = items.last()?;
+    let UseKind::Single(binding) = last.kind else {
+        return None;
+    };
+    let prefix = map.span_followed_by(tree.prefix.span, "::")?;
+    let opening = map.span_followed_by(prefix, "{")?;
+    let last = last
+        .prefix
+        .span
+        .with_hi(last.prefix.span.hi().max(binding.span.hi()));
+    let last = map.span_followed_by(last, ",").unwrap_or(last);
+    let closing = map.span_followed_by(last, "}")?;
+    let braces = opening
+        .with_lo(opening.hi() - BytePos(1))
+        .with_hi(closing.hi());
+    let text = map.span_to_snippet(braces).ok()?;
+    (!text.contains("//") && !text.contains("/*")).then_some(braces)
+}
+
+fn compare_use_statements(left: &str, right: &str) -> Ordering {
+    fn path(statement: &str) -> &str {
+        statement
+            .split_once("use ")
+            .map_or(statement, |(_, path)| path)
+            .trim()
+            .trim_end_matches(';')
+    }
+
+    compare_use_paths(path(left), path(right))
+}
+
+fn compare_use_paths(left: &str, right: &str) -> Ordering {
+    fn names(path: &str) -> impl Iterator<Item = &str> {
+        path.trim_start_matches("::").split("::").map(|part| {
+            let name = part.split_whitespace().next().unwrap_or_default();
+            if name.starts_with('{') { "{" } else { name }
+        })
+    }
+
+    for (left, right) in names(left).zip(names(right)) {
+        let order = compare_use_names(left, right);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    names(left).count().cmp(&names(right).count())
+}
+
+fn compare_use_names(left: &str, right: &str) -> Ordering {
+    // The Rust 2024 style edition puts these segments around version-sorted identifiers.
+    let rank = |name| match name {
+        "self" => 0,
+        "super" => 1,
+        "crate" => 2,
+        "*" => 4,
+        "{" => 5,
+        _ => 3,
+    };
+    rank(left).cmp(&rank(right)).then_with(|| {
+        version_sort(
+            left.trim_start_matches("r#"),
+            right.trim_start_matches("r#"),
+        )
+    })
+}
+
+fn version_sort(mut left: &str, mut right: &str) -> Ordering {
+    let mut leading_zero_order = Ordering::Equal;
+    fn chunk(ident: &str) -> (&str, &str) {
+        let end = if ident.starts_with('_') {
+            1
+        } else if ident.starts_with(|c: char| c.is_ascii_digit()) {
+            ident.bytes().take_while(u8::is_ascii_digit).count()
+        } else {
+            ident
+                .find(|c: char| c == '_' || c.is_ascii_digit())
+                .unwrap_or(ident.len())
+        };
+        ident.split_at(end)
+    }
+
+    while !left.is_empty() && !right.is_empty() {
+        let (a, left_rest) = chunk(left);
+        let (b, right_rest) = chunk(right);
+        let order = if let (Ok(a_number), Ok(b_number)) = (a.parse::<usize>(), b.parse::<usize>()) {
+            leading_zero_order = leading_zero_order.then_with(|| b.len().cmp(&a.len()));
+            a_number.cmp(&b_number)
+        } else {
+            (a != "_", a).cmp(&(b != "_", b))
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+        left = left_rest;
+        right = right_rest;
+    }
+    right
+        .is_empty()
+        .cmp(&left.is_empty())
+        .then(leading_zero_order)
+}
+
+fn normalize_use_leaf(leaf: &str) -> String {
+    let words: Vec<_> = leaf.split_whitespace().collect();
+    match words.as_slice() {
+        [name, "as", alias] if name == alias => (*name).to_owned(),
+        _ => words.join(" "),
+    }
+}
+
 fn import_edits(
     cx: &LateContext<'_>,
     import_span: Span,
@@ -1318,14 +1452,26 @@ fn import_edits(
     if edits.is_empty() {
         return None;
     }
-    let names = names.into_iter().collect::<Vec<_>>().join(", ");
-    let import = if !statements.is_empty() {
-        statements.into_iter().collect::<String>()
-    } else if import_span.is_empty() {
-        format!("{names}, ")
-    } else {
+    let import = if statements.is_empty() {
         let original = cx.sess().source_map().span_to_snippet(import_span).ok()?;
-        format!("{{{original}, {names}}}")
+        let existing = original
+            .strip_prefix('{')
+            .and_then(|body| body.strip_suffix('}'))
+            .unwrap_or(&original);
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.extend(
+            existing
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(normalize_use_leaf),
+        );
+        names.sort_by(|left, right| compare_use_paths(left, right));
+        format!("{{{}}}", names.join(", "))
+    } else {
+        let mut statements: Vec<_> = statements.into_iter().collect();
+        statements.sort_by(|left, right| compare_use_statements(left, right));
+        statements.concat()
     };
     edits.push((import_span, import));
     edits.sort_by_key(|(span, _)| (span.lo(), span.hi()));
@@ -1651,7 +1797,8 @@ impl<'tcx> UseVisitor<'_, 'tcx, '_> {
                         && use_tree.prefix.segments.last().is_some_and(|segment| {
                             segment.res.mod_def_id() == Some(self.source_module)
                         }))
-                    .then(|| nested_use_tree.prefix.span.shrink_to_lo())
+                    .then(|| simple_import_group_span(self.cx, use_tree, items))
+                    .flatten()
                 });
                 Some((path_match, leaf_span, group_span))
             });

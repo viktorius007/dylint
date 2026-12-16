@@ -11,7 +11,7 @@ mod braced {
 }
 
 mod repeated {
-    use std::path::{Path, MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+    use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path};
 
     pub fn check() {
         let _: &Path = "one".as_ref();

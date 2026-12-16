@@ -3,8 +3,11 @@
 ### What it does
 
 Checks paths where imports and qualified uses are mixed for items from the
-same module. Use a parent module for function calls and import other items
-directly.
+same module. Functions are called through their parent module, as in
+`env::var("LD_PRELOAD")` with `use std::env;`. Other items are imported
+by their full path and used by their short name, as in
+`VarError::NotPresent` with `use std::env::VarError;`.
+A file that follows both conventions produces no finding.
 
 ### Why is this bad?
 
@@ -41,16 +44,17 @@ fn main() {
 }
 ```
 
-Instead, either use:
+The lint leaves this file alone because it follows both conventions.
 
 ```rust
 use std::env::{self, VarError};
+
 fn main() {
     assert_eq!(env::var("LD_PRELOAD"), Err(VarError::NotPresent));
 }
 ```
 
-Or use:
+Separate imports have the same result.
 
 ```rust
 use std::env;

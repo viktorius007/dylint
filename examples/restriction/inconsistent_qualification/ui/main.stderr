@@ -69,7 +69,7 @@ LL | use std::env::var;
    | ^^^^^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~ use std::env::{var, VarError};
+LL ~ use std::env::{VarError, var};
 LL |
 LL | fn main() {
 LL ~     assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
@@ -88,7 +88,7 @@ LL |     use std::env::var;
    |     ^^^^^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~     use std::env::{var, VarError};
+LL ~     use std::env::{VarError, var};
 LL |
 LL |     fn foo() {
 LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
@@ -107,7 +107,7 @@ LL |         use std::env::var_os;
    |         ^^^^^^^^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~         use std::env::{var_os, VarError};
+LL ~         use std::env::{VarError, var_os};
 LL |
 LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
    |
@@ -125,7 +125,7 @@ LL |     use std::env::split_paths;
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~     use std::env::{split_paths, consts};
+LL ~     use std::env::{consts, split_paths};
 LL |
 LL |     fn foo() {
 LL |         let _ = split_paths("");
