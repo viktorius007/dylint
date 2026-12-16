@@ -1,4 +1,5 @@
 // run-rustfix
+// rustfix-only-machine-applicable
 #![feature(custom_inner_attributes)] #![rustfmt::skip]
 #![allow(unused)]
 #![allow(

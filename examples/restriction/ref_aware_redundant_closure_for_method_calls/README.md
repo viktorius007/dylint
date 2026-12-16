@@ -6,6 +6,9 @@ This is essentially a ref-aware fork of Clippy's [`redundant_closure_for_method_
 lint. It suggests to remove a closure when made possible by a use of `as_ref`, `as_mut`,
 `as_deref`, or `as_deref_mut`.
 
+Automatic suggestions use an in-scope type name when possible. Review suggestions
+manually if name resolution or preserving ownership is uncertain.
+
 ### Known problems
 
 Currently works only for [`Option`]s.

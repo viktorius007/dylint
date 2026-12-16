@@ -1,8 +1,12 @@
 // run-rustfix
+// rustfix-only-machine-applicable
+
+#![deny(unused_qualifications)]
 
 use std::{
     ops::{Deref, DerefMut},
     path::Path,
+    time::Duration,
 };
 
 struct DerefMutExample<T> {
@@ -24,6 +28,8 @@ impl<T> DerefMut for DerefMutExample<T> {
 }
 
 fn main() {
+    descriptors::tests::length_constraint();
+    let _ = Some(Duration::from_secs(2)).map(|duration| duration.as_secs());
     let _ = std::fs::read_dir(Path::new("."))
         .ok()
         .and_then(|mut entries| entries.next())
@@ -42,4 +48,31 @@ fn main() {
     let _ = Path::new(".")
         .metadata()
         .and_then(|metadata| metadata.modified());
+}
+
+mod vocabulary {
+    #[derive(Clone, Copy)]
+    pub struct LengthConstraint;
+
+    impl LengthConstraint {
+        pub fn max_len(&self) -> usize {
+            42
+        }
+
+        pub fn default_value<T: Default>(&self) -> T {
+            T::default()
+        }
+    }
+}
+
+mod descriptors {
+    pub mod tests {
+        pub fn length_constraint() {
+            let length =
+                Some(crate::vocabulary::LengthConstraint).map(|constraint| constraint.max_len());
+            assert_eq!(length, Some(42));
+            let _ = Some(crate::vocabulary::LengthConstraint)
+                .map(|constraint| constraint.default_value::<u32>());
+        }
+    }
 }

@@ -1,5 +1,4 @@
 #![feature(rustc_private)]
-#![allow(unused_imports)]
 #![cfg_attr(dylint_lib = "general", allow(crate_wide_allow))]
 #![cfg_attr(
     dylint_lib = "inconsistent_qualification",
@@ -7,76 +6,48 @@
 )]
 #![warn(unused_extern_crates)]
 
+extern crate rustc_attr_ir;
 extern crate rustc_errors;
 extern crate rustc_hir;
-extern crate rustc_infer;
 extern crate rustc_middle;
-extern crate rustc_trait_selection;
+extern crate rustc_span;
 
 use clippy_utils::{
-    diagnostics::{span_lint_and_sugg, span_lint_and_then},
-    higher,
-    higher::VecArgs,
-    is_adjusted,
+    diagnostics::span_lint_and_sugg,
+    get_parent_expr, is_adjusted,
+    paths::{PathNS, lookup_path},
     res::{MaybeDef, MaybeResPath},
-    source::snippet_opt,
+    source::{snippet_opt, trim_span},
     sym,
-    usage::{local_used_after_expr, local_used_in},
+    ty::is_copy,
 };
+use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_errors::Applicability;
 use rustc_hir::{
-    BindingMode, Expr, ExprKind, FnRetTy, Param, PatKind, QPath, Safety, TyKind, def_id::DefId,
+    BindingMode, Expr, ExprKind, FnRetTy, GenericParamKind, HirId, ItemKind, Node, PatKind, Safety,
+    StmtKind, TyKind,
+    def::{DefKind, Namespace},
+    def_id::DefId,
 };
-use rustc_infer::infer::TyCtxtInferExt;
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty::{
-    self, Binder, ClosureArgs, ClosureKind, EarlyBinder, FnSig, GenericArg, GenericArgKind,
-    GenericArgs, ImplPolarity, List, Region, RegionKind, Ty, TyCtxt, TypeVisitableExt,
-    TypeckResults,
+    self, ClosureArgs, EarlyBinder, FnSig, GenericArg, GenericArgKind, GenericArgs, Region,
+    RegionKind, Ty, TyCtxt, TypeVisitableExt,
 };
-use rustc_trait_selection::error_reporting::InferCtxtErrorExt as _;
+use rustc_span::{Ident, Span, Symbol, kw};
 
-use clippy_utils::{get_parent_expr, source::trim_span, ty::is_copy};
-use rustc_lint::LintContext;
 use rustc_middle::ty::adjustment::{
     Adjust, Adjustment, AutoBorrow, AutoBorrowMutability, DerefAdjustKind, OverloadedDeref,
 };
 
 dylint_linting::declare_late_lint! {
-    /// ### What it does
-    ///
-    /// This is essentially a ref-aware fork of Clippy's [`redundant_closure_for_method_calls`]
-    /// lint. It suggests to remove a closure when made possible by a use of `as_ref`, `as_mut`,
-    /// `as_deref`, or `as_deref_mut`.
-    ///
-    /// ### Known problems
-    ///
-    /// Currently works only for [`Option`]s.
-    ///
-    /// ### Example
-    ///
-    /// ```rust
-    /// Some(String::from("a")).map(|s| s.is_empty());
-    /// Some(String::from("a")).map(|s| s.to_uppercase());
-    /// ```
-    ///
-    /// Use instead:
-    ///
-    /// ```rust
-    /// Some(String::from("a")).as_ref().map(String::is_empty);
-    /// Some(String::from("a")).as_deref().map(str::to_uppercase);
-    /// ```
-    ///
-    /// [`Option`]: https://doc.rust-lang.org/std/option/enum.Option.html
-    /// [`redundant_closure_for_method_calls`]:
-    ///   https://rust-lang.github.io/rust-clippy/master/#redundant_closure_for_method_calls
+    #[doc = include_str!("../README.md")]
     pub REF_AWARE_REDUNDANT_CLOSURE_FOR_METHOD_CALLS,
     Warn,
     "a ref-aware fork of `redundant_closure_for_method_calls`"
 }
 
 impl<'tcx> LateLintPass<'tcx> for RefAwareRedundantClosureForMethodCalls {
-    #[allow(clippy::too_many_lines)]
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>) {
         let body = if let ExprKind::Closure(c) = expr.kind
             && c.fn_decl
@@ -91,26 +62,6 @@ impl<'tcx> LateLintPass<'tcx> for RefAwareRedundantClosureForMethodCalls {
             return;
         };
 
-        #[cfg(any())]
-        if body.value.span.from_expansion() {
-            if body.params.is_empty() {
-                if let Some(VecArgs::Vec(&[])) = higher::VecArgs::hir(cx, body.value) {
-                    // replace `|| vec![]` with `Vec::new`
-                    span_lint_and_sugg(
-                        cx,
-                        REDUNDANT_CLOSURE,
-                        expr.span,
-                        "redundant closure",
-                        "replace the closure with `Vec::new`",
-                        "std::vec::Vec::new".into(),
-                        Applicability::MachineApplicable,
-                    );
-                }
-            }
-            // skip `foo(|| macro!())`
-            return;
-        }
-
         let typeck = cx.typeck_results();
         let closure = if let ty::Closure(_, closure_subs) = typeck.expr_ty(expr).kind() {
             closure_subs.as_closure()
@@ -118,151 +69,63 @@ impl<'tcx> LateLintPass<'tcx> for RefAwareRedundantClosureForMethodCalls {
             return;
         };
 
-        if is_adjusted(cx, body.value) {
+        let (ExprKind::MethodCall(path, receiver, [], _), [param]) = (body.value.kind, body.params)
+        else {
             return;
-        }
-
-        #[allow(clippy::single_match)]
-        match body.value.kind {
-            /* ExprKind::Call(callee, args)
-                if matches!(
-                    callee.kind,
-                    ExprKind::Path(QPath::Resolved(..) | QPath::TypeRelative(..))
-                ) =>
-            {
-                let callee_ty = typeck.expr_ty(callee).peel_refs();
-                if matches!(type_diagnostic_name(cx, callee_ty), Some(sym::Arc | sym::Rc))
-                    || !check_inputs(typeck, body.params, None, args)
-                {
-                    return;
-                }
-                let callee_ty_adjusted = typeck
-                    .expr_adjustments(callee)
-                    .last()
-                    .map_or(callee_ty, |a| a.target.peel_refs());
-
-                let sig = match callee_ty_adjusted.kind() {
-                    ty::FnDef(def, _) => cx.tcx.fn_sig(def).skip_binder().skip_binder(),
-                    ty::FnPtr(sig) => sig.skip_binder(),
-                    ty::Closure(_, subs) => cx
-                        .tcx
-                        .signature_unclosure(subs.as_closure().sig(), Unsafety::Normal)
-                        .skip_binder(),
-                    _ => {
-                        if typeck.type_dependent_def_id(body.value.hir_id).is_some()
-                            && let subs = typeck.node_args(body.value.hir_id)
-                            && let output = typeck.expr_ty(body.value)
-                            && let ty::Tuple(tys) = subs.type_at(1).kind()
-                        {
-                            cx.tcx.mk_fn_sig(tys, output, false, Unsafety::Normal, Abi::Rust)
-                        } else {
-                            return;
-                        }
-                    },
-                };
-                if check_sig(cx, closure, sig)
-                    && let generic_args = typeck.node_args(callee.hir_id)
-                    // Given some trait fn `fn f() -> ()` and some type `T: Trait`, `T::f` is not
-                    // `'static` unless `T: 'static`. The cast `T::f as fn()` will, however, result
-                    // in a type which is `'static`.
-                    // For now ignore all callee types which reference a type parameter.
-                    && !generic_args.types().any(|t| matches!(t.kind(), ty::Param(_)))
-                {
-                    span_lint_and_then(cx, REDUNDANT_CLOSURE, expr.span, "redundant closure", |diag| {
-                        if let Some(mut snippet) = snippet_opt(cx, callee.span) {
-                            if let Ok((ClosureKind::FnMut, _)) = cx.tcx.infer_ctxt().build().type_implements_fn_trait(
-                                cx.param_env,
-                                Binder::bind_with_vars(callee_ty_adjusted, List::empty()),
-                                ImplPolarity::Positive,
-                            ) && path_to_local(callee).map_or(false, |l| {
-                                local_used_in(cx, l, args) || local_used_after_expr(cx, l, expr)
-                            }) {
-                                // Mutable closure is used after current expr; we cannot consume it.
-                                snippet = format!("&mut {snippet}");
-                            }
-                            diag.span_suggestion(
-                                expr.span,
-                                "replace the closure with the function itself",
-                                snippet,
-                                Applicability::MachineApplicable,
-                            );
-                        }
-                    });
-                }
-            }, */
-            ExprKind::MethodCall(path, self_, args, _) => {
-                if let Some(method_name) = check_inputs(cx, body.params, Some(self_), args)
-                    && let Some(parent_expr) = get_parent_expr(cx, expr)
-                    && let ExprKind::MethodCall(parent_path, parent_receiver, _, span) =
-                        parent_expr.kind
-                    && let parent_receiver_ty = cx.typeck_results().expr_ty(parent_receiver)
-                    && parent_receiver_ty.is_diag_item(cx, sym::Option)
-                    && let Some(method_def_id) = typeck.type_dependent_def_id(body.value.hir_id)
-                    && check_sig(
-                        cx,
-                        closure,
-                        cx.tcx.fn_sig(method_def_id).skip_binder().skip_binder(),
-                    )
-                {
-                    let parent_method_call_span = trim_span(
-                        cx.sess().source_map(),
-                        span.with_lo(parent_receiver.span.hi()),
-                    );
-                    span_lint_and_then(
-                        cx,
-                        REF_AWARE_REDUNDANT_CLOSURE_FOR_METHOD_CALLS,
-                        parent_method_call_span,
-                        "redundant closure",
-                        |diag| {
-                            let args = typeck.node_args(body.value.hir_id);
-                            let name = get_ufcs_type_name(cx, method_def_id, args);
-                            diag.span_suggestion(
-                                parent_method_call_span,
-                                "replace the closure with the method itself",
-                                format!(
-                                    ".{method_name}().{}({name}::{})",
-                                    parent_path.ident.name, path.ident.name
-                                ),
-                                Applicability::MachineApplicable,
-                            );
-                        },
-                    );
-                }
-            }
-            _ => (),
-        }
-    }
-}
-
-fn check_inputs(
-    cx: &LateContext<'_>,
-    params: &[Param<'_>],
-    self_arg: Option<&Expr<'_>>,
-    args: &[Expr<'_>],
-) -> Option<&'static str> {
-    let maybe_method_names = if params.len() == self_arg.map_or(0, |_| 1) + args.len() {
-        params
-            .iter()
-            .zip(self_arg.into_iter().chain(args))
-            .map(|(p, arg)| {
-                if matches!(
-                    p.pat.kind,
-                    PatKind::Binding(BindingMode::NONE | BindingMode::MUT, id, _, None)
-                    if arg.res_local_id() == Some(id)
+        };
+        if let PatKind::Binding(BindingMode::NONE | BindingMode::MUT, id, _, None) = param.pat.kind
+            && !is_adjusted(cx, body.value)
+            && receiver.res_local_id() == Some(id)
+            && let Some(method_name) =
+                method_name_from_adjustments(cx, typeck.expr_adjustments(receiver))
+            && let Some(parent_expr) = get_parent_expr(cx, expr)
+            && let ExprKind::MethodCall(parent_path, parent_receiver, _, span) = parent_expr.kind
+            && let parent_receiver_ty = cx.typeck_results().expr_ty(parent_receiver)
+            && parent_receiver_ty.is_diag_item(cx, sym::Option)
+            && let Some(method_def_id) = typeck.type_dependent_def_id(body.value.hir_id)
+            && check_sig(
+                cx,
+                closure,
+                cx.tcx.fn_sig(method_def_id).skip_binder().skip_binder(),
+            )
+        {
+            let parent_method_call_span = trim_span(
+                cx.sess().source_map(),
+                span.with_lo(parent_receiver.span.hi()),
+            );
+            let args = typeck.node_args(body.value.hir_id);
+            let (name, resolved) = get_ufcs_type_name(cx, expr, method_def_id, args);
+            let method = Ident::new(path.ident.name, expr.span);
+            let function = format!("{name}::{method}");
+            let (span, replacement, applicability) = if resolved
+                && path.args.is_none()
+                && stable(cx.tcx, method_def_id)
+                && let Some((span, replacement)) = automatic_replacement(
+                    cx,
+                    parent_expr,
+                    expr,
+                    method_name,
+                    parent_method_call_span,
+                    &function,
                 ) {
-                    method_name_from_adjustments(cx, cx.typeck_results().expr_adjustments(arg))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if let [maybe_method_name] = maybe_method_names.as_slice() {
-        *maybe_method_name
-    } else {
-        None
+                (span, replacement, Applicability::MachineApplicable)
+            } else {
+                (
+                    parent_method_call_span,
+                    format!(".{method_name}().{}({function})", parent_path.ident.name),
+                    Applicability::MaybeIncorrect,
+                )
+            };
+            span_lint_and_sugg(
+                cx,
+                REF_AWARE_REDUNDANT_CLOSURE_FOR_METHOD_CALLS,
+                span,
+                "redundant closure",
+                "replace the closure with the method itself",
+                replacement,
+                applicability,
+            );
+        }
     }
 }
 
@@ -371,52 +234,256 @@ fn has_late_bound_to_non_late_bound_regions(from_sig: FnSig<'_>, to_sig: FnSig<'
         }
     }
 
-    assert_eq!(
-        from_sig.inputs_and_output.len(),
-        to_sig.inputs_and_output.len()
-    );
-    from_sig
-        .inputs_and_output
-        .iter()
-        .zip(to_sig.inputs_and_output)
+    let (from, to) = (from_sig.inputs_and_output, to_sig.inputs_and_output);
+    assert_eq!(from.len(), to.len());
+    from.iter()
+        .zip(to)
         .any(|(from_ty, to_ty)| check_ty(from_ty, to_ty))
 }
 
 fn get_ufcs_type_name<'tcx>(
     cx: &LateContext<'tcx>,
+    closure: &Expr<'_>,
     method_def_id: DefId,
     args: GenericArgs<'tcx>,
-) -> String {
+) -> (String, bool) {
     let assoc_item = cx.tcx.associated_item(method_def_id);
     let def_id = assoc_item.container_id(cx.tcx);
-    match assoc_item.container {
-        ty::AssocContainer::Trait => cx.tcx.def_path_str(def_id),
-        ty::AssocContainer::InherentImpl | ty::AssocContainer::TraitImpl(_) => {
-            let ty = cx
-                .tcx
-                .type_of(def_id)
-                .instantiate_identity()
-                .skip_norm_wip();
-            match ty.kind() {
-                ty::Adt(adt, _) => cx.tcx.def_path_str(adt.did()),
-                ty::Array(..)
-                | ty::Dynamic(..)
-                | ty::Never
-                | ty::RawPtr(_, _)
-                | ty::Ref(..)
-                | ty::Slice(_)
-                | ty::Tuple(_) => {
-                    format!(
-                        "<{}>",
-                        EarlyBinder::bind(cx.tcx, ty)
-                            .instantiate(cx.tcx, args)
-                            .skip_norm_wip()
-                    )
-                }
-                _ => ty.to_string(),
-            }
-        }
+    if matches!(assoc_item.container, ty::AssocContainer::Trait) {
+        return (display_type_path(cx, closure, def_id).0, false);
     }
+    let ty = cx
+        .tcx
+        .type_of(def_id)
+        .instantiate_identity()
+        .skip_norm_wip();
+    match ty.kind() {
+        ty::Adt(adt, _) => {
+            let (path, resolved) = display_type_path(cx, closure, adt.did());
+            // Type::method can be ambiguous when several inherent impls
+            // have the same method name for different instantiations.
+            let unique = cx
+                .tcx
+                .inherent_impls(adt.did())
+                .iter()
+                .flat_map(|&imp| {
+                    cx.tcx
+                        .associated_items(imp)
+                        .filter_by_name_unhygienic(assoc_item.name())
+                })
+                .count()
+                == 1;
+            let inherent = matches!(assoc_item.container, ty::AssocContainer::InherentImpl);
+            (path, resolved && unique && inherent)
+        }
+        ty::Array(..)
+        | ty::Dynamic(..)
+        | ty::Never
+        | ty::RawPtr(_, _)
+        | ty::Ref(..)
+        | ty::Slice(_)
+        | ty::Tuple(_) => (
+            format!(
+                "<{}>",
+                EarlyBinder::bind(cx.tcx, ty)
+                    .instantiate(cx.tcx, args)
+                    .skip_norm_wip()
+            ),
+            false,
+        ),
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => {
+            let name = ty.to_string();
+            let sym = Symbol::intern(&name);
+            let tcx = cx.tcx;
+            let module = tcx.parent_module(closure.hir_id).to_local_def_id();
+            let shadowed = tcx
+                .module_children_local(module)
+                .iter()
+                .any(|child| child.ident.name == sym && child.res.ns() == Some(Namespace::TypeNS));
+            (name, !shadowed)
+        }
+        _ => (ty.to_string(), false),
+    }
+}
+
+fn automatic_replacement(
+    cx: &LateContext<'_>,
+    call: &Expr<'_>,
+    closure: &Expr<'_>,
+    projection: &str,
+    suffix: Span,
+    function: &str,
+) -> Option<(Span, String)> {
+    let ExprKind::MethodCall(combinator, receiver, [argument], _) = call.kind else {
+        return None;
+    };
+    let name = combinator.ident.name;
+    if !matches!(name, sym::map | sym::and_then)
+        || argument.hir_id != closure.hir_id
+        || call.span.from_expansion()
+        || receiver.span.from_expansion()
+        || !unambiguous_scope(cx, closure.hir_id)
+    {
+        return None;
+    }
+    if projection == "copied" {
+        return Some((suffix, format!(".copied().{name}({function})")));
+    }
+
+    let ty::Adt(adt, args) = cx.typeck_results().expr_ty(receiver).kind() else {
+        return None;
+    };
+    // Borrowing the original option instead of its moved payload can keep an
+    // owning value alive longer or mutate a place the original closure consumed.
+    if receiver.is_syntactic_place_expr() || !is_copy(cx, args.type_at(0)) {
+        return None;
+    }
+    let borrow = match projection {
+        "as_ref" => "&",
+        "as_mut" => "&mut ",
+        _ => return None,
+    };
+    // Call the inherent projection even when a trait defines a by-value method.
+    let option_path = scoped_type_path(cx, closure, adt.did())?;
+    let value = snippet_opt(cx, receiver.span)?;
+    Some((
+        call.span,
+        format!("{option_path}::{projection}({borrow}({value})).{name}({function})"),
+    ))
+}
+
+fn display_type_path(cx: &LateContext<'_>, closure: &Expr<'_>, def_id: DefId) -> (String, bool) {
+    scoped_type_path(cx, closure, def_id).map_or_else(
+        || {
+            let path = cx.tcx.def_path_str(def_id);
+            let prefix = if def_id.is_local() { "crate::" } else { "" };
+            (format!("{prefix}{path}"), false)
+        },
+        |path| (path, true),
+    )
+}
+
+fn scoped_type_path(cx: &LateContext<'_>, expr: &Expr<'_>, mut target: DefId) -> Option<String> {
+    let tcx = cx.tcx;
+    let module = tcx.parent_module(expr.hir_id);
+    let children = tcx.module_children_local(module.to_local_def_id());
+    let prelude = prelude_module(cx, expr.hir_id);
+    let context = expr.span.ctxt().normalize_to_macros_2_0();
+    let mut suffix = String::new();
+    loop {
+        if !stable(tcx, target) {
+            return None;
+        }
+        if let Some(name) = children
+            .iter()
+            .filter(|child| child.ident.span.ctxt().normalize_to_macros_2_0() == context)
+            .chain(prelude.into_iter().flat_map(|prelude| {
+                tcx.module_children(prelude).iter().filter(|child| {
+                    !children.iter().any(|local| {
+                        local.ident.name == child.ident.name
+                            && local.res.ns() == Some(Namespace::TypeNS)
+                    })
+                })
+            }))
+            .find_map(|child| {
+                let name = child.ident.name;
+                let mut imports = child.reexport_chain.iter().filter_map(|item| item.id());
+                (name != kw::Underscore
+                    && child.res.opt_def_id() == Some(target)
+                    && imports.all(|id| stable(tcx, id)))
+                .then(|| Ident::new(name, expr.span))
+            })
+        {
+            return Some(format!("{name}{suffix}"));
+        }
+
+        if !target.is_local() {
+            return None;
+        }
+        let Some(parent) = tcx.opt_parent(target) else {
+            return Some(format!("crate{suffix}"));
+        };
+        if tcx.def_kind(parent) != DefKind::Mod
+            || !tcx
+                .visibility(target)
+                .is_accessible_from(module.to_def_id(), tcx)
+        {
+            return None;
+        }
+        let name = tcx.item_name(target);
+        if !tcx
+            .module_children_local(parent.expect_local())
+            .iter()
+            .any(|child| {
+                child.ident.name == name
+                    && child.res.opt_def_id() == Some(target)
+                    && child.ident.span.ctxt().normalize_to_macros_2_0() == context
+            })
+        {
+            return None;
+        }
+        let name = Ident::new(name, expr.span);
+        suffix.insert_str(0, &format!("::{name}"));
+        target = parent;
+    }
+}
+
+fn stable(tcx: TyCtxt<'_>, target: DefId) -> bool {
+    tcx.lookup_deprecation(target).is_none()
+        && tcx
+            .lookup_stability(target)
+            .is_none_or(|stability| !stability.is_unstable())
+}
+
+fn prelude_module(cx: &LateContext<'_>, hir_id: HirId) -> Option<DefId> {
+    let tcx = cx.tcx;
+    if tcx.hir_parent_iter(hir_id).any(|(id, _)| {
+        tcx.hir_attrs(id)
+            .iter()
+            .any(|attr| matches!(attr, Attribute::Parsed(AttributeKind::NoImplicitPrelude)))
+    }) {
+        return None;
+    }
+    tcx.hir_root_module().item_ids.iter().find_map(|&id| {
+        let item = tcx.hir_item(id);
+        let ItemKind::Use(tree) = item.kind else {
+            return None;
+        };
+        if !tcx
+            .hir_attrs(item.hir_id())
+            .iter()
+            .any(|attr| matches!(attr, Attribute::Parsed(AttributeKind::PreludeImport)))
+        {
+            return None;
+        }
+        // The compiler-injected glob retains names but no resolutions in HIR.
+        let segments = tree.prefix.segments;
+        let path: Vec<_> = segments.iter().map(|part| part.ident.name).collect();
+        let [prelude] = lookup_path(tcx, PathNS::Type, &path)[..] else {
+            return None;
+        };
+        Some(prelude)
+    })
+}
+
+fn unambiguous_scope(cx: &LateContext<'_>, hir_id: HirId) -> bool {
+    let tcx = cx.tcx;
+    let module = tcx.parent_module(hir_id).to_local_def_id();
+    if tcx.features().prelude_import()
+        || tcx
+            .resolutions(())
+            .ambig_module_children
+            .contains_key(&module)
+    {
+        return false;
+    }
+    tcx.hir_parent_iter(hir_id)
+        .take_while(|(_, node)| !matches!(node, Node::Item(item) if matches!(item.kind, ItemKind::Mod(..))))
+        .all(|(_, node)| {
+            node.generics().is_none_or(|generics| {
+                !generics.params.iter().any(|parameter| matches!(parameter.kind, GenericParamKind::Type { .. }))
+            }) && !matches!(node, Node::Block(block) if block.stmts.iter().any(|stmt| matches!(stmt.kind, StmtKind::Item(_))))
+        })
 }
 
 #[test]
