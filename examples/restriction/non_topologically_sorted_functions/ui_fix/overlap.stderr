@@ -35,18 +35,5 @@ LL +     }
 LL + }
    |
 
-warning: function definitions are not topologically sorted
-  --> $DIR/overlap.rs:12:5
-   |
-LL |     fn callee() {}
-   |     ^^^^^^^^^^^^^^ function `S::callee` should be defined after `S::caller`
-   |
-   = help: move S::callee's definition to later in the impl block
-note: `S::callee` is called from `S::caller` here
-  --> $DIR/overlap.rs:15:9
-   |
-LL |         Self::callee();
-   |         ^^^^^^^^^^^^^^
-
-warning: 2 warnings emitted
+warning: 1 warning emitted
 

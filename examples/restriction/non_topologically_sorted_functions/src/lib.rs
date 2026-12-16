@@ -282,7 +282,7 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
         let violations = Self::find_violations(cx, &constraints, &functions, &unit_spans);
 
         let level = cx.get_lint_level_spec(NON_TOPOLOGICALLY_SORTED_FUNCTIONS);
-        let mut edits: Vec<_> = violations
+        let edits: Vec<_> = violations
             .iter()
             .map(|violation| {
                 self.move_item(cx, violation.span_second_item, violation.span_first_item)
@@ -312,14 +312,15 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
                 .any(|other| window.lo() <= other.hi() && other.lo() <= window.hi())
             {
                 deferred.insert(index);
-                edits[index] = None;
             } else {
                 self.fix_windows.push(window);
             }
         }
 
         for (index, (violation, edit)) in violations.into_iter().zip(edits).enumerate() {
-            Self::report_violation(cx, violation, edit, deferred.contains(&index));
+            if !deferred.contains(&index) {
+                Self::report_violation(cx, violation, edit);
+            }
         }
     }
 }
@@ -664,19 +665,25 @@ impl NonTopologicallySortedFunctions {
 
     fn line_end(source: &str, pos: usize) -> Option<usize> {
         let after = source.get(pos..)?;
-        let end = after.find('\n').unwrap_or(after.len());
-        let rest = after[..end].trim();
-        if rest.is_empty()
-            || (rest.starts_with("//")
-                && matches!(
-                    tokenize(rest, FrontmatterAllowed::No).next()?.kind,
-                    TokenKind::LineComment { doc_style: None }
-                ))
-        {
-            Some(pos + end + usize::from(end < after.len()))
-        } else {
-            None
+        let mut consumed = 0;
+        for token in tokenize(after, FrontmatterAllowed::No) {
+            let next = consumed + token.len as usize;
+            match token.kind {
+                TokenKind::Whitespace => {
+                    if let Some(newline) = after[consumed..next].find('\n') {
+                        return Some(pos + consumed + newline + 1);
+                    }
+                }
+                TokenKind::LineComment { doc_style: None }
+                | TokenKind::BlockComment {
+                    doc_style: None,
+                    terminated: true,
+                } => {}
+                _ => return None,
+            }
+            consumed = next;
         }
+        Some(pos + consumed)
     }
 
     fn has_expansion(source: &str) -> bool {
@@ -730,7 +737,6 @@ impl NonTopologicallySortedFunctions {
         cx: &LateContext<'_>,
         violation: Violation,
         edit: Option<(Span, Span, String)>,
-        deferred: bool,
     ) {
         let Violation {
             name_first_fn,
@@ -771,7 +777,7 @@ impl NonTopologicallySortedFunctions {
                         vec![(removal, String::new()), (insertion, text)],
                         Applicability::MachineApplicable,
                     );
-                } else if !deferred {
+                } else {
                     diag.help("move this item by hand");
                 }
 
