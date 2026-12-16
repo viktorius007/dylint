@@ -202,10 +202,14 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
                 self.shared_item_spans.extend([other, range]);
             }
         }
+        // A derive can give several generated impls the same span. Only repeated written
+        // spans indicate that the compiler loaded the same item into multiple modules.
         let mut seen = HashSet::new();
         for id in cx.tcx.hir_crate_items(()).free_items() {
             let item = cx.tcx.hir_item(id);
-            if matches!(item.kind, ItemKind::Fn { .. } | ItemKind::Impl(..)) {
+            if !item.span.from_expansion()
+                && matches!(item.kind, ItemKind::Fn { .. } | ItemKind::Impl(..))
+            {
                 let range = (item.span.lo(), item.span.hi());
                 if !seen.insert(range) {
                     self.shared_item_spans.insert(range);

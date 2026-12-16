@@ -35,10 +35,17 @@ fn bar() {}
 
 ### Applying fixes
 
-Run `cargo dylint --fix --lib non_topologically_sorted_functions` again while it
-continues to move items. Overlapping moves can take more than one run. When the
-lint asks you to move an item by hand, it leaves the source alone because it
-cannot verify that the move preserves the item's meaning.
+Run `cargo dylint --fix --lib non_topologically_sorted_functions` to apply the
+available moves for functions, methods, and whole impl blocks. The fix carries
+the item's attributes and attached comments. It can move items past derived
+impls and can carry ordinary macro invocations with the item.
+
+Run the lint again after applying fixes. A move can expose a new ordering
+violation, so even one initial finding can take several runs to clear.
+
+Some findings need manual attention. Textual macro bindings can change name
+resolution across the move. Macro-generated items and source loaded by multiple
+modules can lack a single written order that satisfies the lint.
 
 ### Configuration
 
@@ -58,19 +65,7 @@ cannot verify that the move preserves the item's meaning.
 - Calls through trait methods may not constrain the position of their concrete
   implementation.
 
-### Applying fixes
-
-`cargo dylint --fix --lib non_topologically_sorted_functions` applies the
-available moves. Run the lint again after applying fixes. A move can change
-which item needs to move next.
-
-The fix carries each item with its attributes and attached comments. It can
-move an ordinary macro invocation with its item. A move that crosses a textual
-macro binding can change name resolution, so that finding still needs manual
-attention. Source shared by multiple modules and items produced by macro
-expansion can also require manual attention.
-
-#### What the fix does not preserve
+### Source locations and file contents
 
 Moving items changes source positions. For example, a
 `#[track_caller]` function that returns

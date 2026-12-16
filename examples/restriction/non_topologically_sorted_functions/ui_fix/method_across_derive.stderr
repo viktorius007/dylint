@@ -1,0 +1,27 @@
+error: function definitions are not topologically sorted
+  --> $DIR/method_across_derive.rs:10:5
+   |
+LL |     fn callee() {}
+   |     ^^^^^^^^^^^^^^ function `Item::callee` should be defined after `Item::caller`
+   |
+   = help: move Item::callee's definition to later in the impl block
+note: `Item::callee` is called from `Item::caller` here
+  --> $DIR/method_across_derive.rs:20:9
+   |
+LL |         Self::callee();
+   |         ^^^^^^^^^^^^^^
+   = note: requested on the command line with `-D non-topologically-sorted-functions`
+help: move the item after its predecessor
+   |
+LL |     pub fn separator() {
+LL |         #[derive(Clone, Copy)]
+...
+LL |     }
+LL + 
+LL +     /// Checks the marker.
+LL +     #[doc = "Called by the entry point."]
+LL +     fn callee() {}
+   |
+
+error: aborting due to 1 previous error
+
