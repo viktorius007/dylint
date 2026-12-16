@@ -5,7 +5,7 @@ extern crate rustc_ast;
 extern crate rustc_errors;
 extern crate rustc_span;
 
-use clippy_utils::{diagnostics::span_lint_and_then, source::snippet_opt};
+use clippy_utils::{diagnostics::span_lint_and_sugg, source::snippet_opt};
 use regex::Regex;
 use rustc_ast::{Expr, ExprKind, token::LitKind};
 use rustc_errors::Applicability;
@@ -23,12 +23,13 @@ dylint_linting::declare_early_lint! {
     /// - contains no escaped characters besides '\n', '\"', or '\\'
     /// - has no space or tab directly before a '\n' (the raw form would end a source line in
     ///   whitespace, where it cannot be seen and a whitespace trim changes the string)
+    /// - has a readable replacement that passes Clippy’s raw string lints
     ///
     /// ### Why is this bad?
     ///
     /// Raw strings can make quotes and backslashes easier to read. A plain multiline string
-    /// suffices when only line breaks need unescaping. The lint omits the fix if no readable
-    /// spelling satisfies Clippy’s raw string lints.
+    /// suffices when only line breaks need unescaping. Every warning includes a
+    /// machine-applicable replacement.
     ///
     /// ### Example
     ///
@@ -87,17 +88,16 @@ fn check_literal(cx: &EarlyContext<'_>, span: Span) {
         && chars.iter().all(|&(_, x)| b"n\"\\".contains(&x))
         && let s_unescaped = unescape(s, chars)
         && !ends_a_line_in_whitespace(&s_unescaped)
+        && let Some(suggestion) = readable_literal(&s_unescaped)
     {
-        span_lint_and_then(
+        span_lint_and_sugg(
             cx,
             UNREADABLE_COOKED_STRING_LITERAL,
             span,
             "cooked string literal that would be more readable raw",
-            |diag| {
-                if let Some(suggestion) = readable_literal(&s_unescaped) {
-                    diag.span_suggestion(span, "use", suggestion, Applicability::MachineApplicable);
-                }
-            },
+            "use",
+            suggestion,
+            Applicability::MachineApplicable,
         );
     }
 }
