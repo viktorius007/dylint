@@ -35,7 +35,7 @@ use rustc_lint::{
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_span::{
-    Ident, Span, Symbol,
+    BytePos, Ident, Span, Symbol,
     hygiene::{AstPass, ExpnKind},
     symbol::kw,
 };
@@ -53,7 +53,7 @@ dylint_linting::__maybe_mangle! {
     pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
         dylint_linting::init_config(sess);
         lint_store.register_lints(&[INCONSISTENT_QUALIFICATION]);
-        let macro_arguments = Arc::new(Mutex::new(Vec::new()));
+        let macro_arguments = Arc::new(Mutex::new(HashMap::new()));
         let early_arguments = macro_arguments.clone();
         lint_store.register_pre_expansion_lint_pass(Box::new(move || {
             Box::new(MacroArguments(early_arguments.clone()))
@@ -102,12 +102,10 @@ dylint_linting::declare_lint! {
     /// Or use:
     ///
     /// ```rust
-    /// fn main() {
-    ///     assert_eq!(
-    ///         std::env::var("LD_PRELOAD"),
-    ///         Err(std::env::VarError::NotPresent)
-    ///     );
-    /// }
+    /// assert_eq!(
+    ///     std::env::var("LD_PRELOAD"),
+    ///     Err(std::env::VarError::NotPresent)
+    /// );
     /// ```
     pub INCONSISTENT_QUALIFICATION,
     Warn,
@@ -118,13 +116,27 @@ dylint_linting::impl_lint_pass!(MacroArguments => []);
 dylint_linting::impl_lint_pass!(InconsistentQualification => [INCONSISTENT_QUALIFICATION]);
 
 // A forwarding macro can leave no expansion marks on its argument or its HIR parents.
-struct MacroArguments(Arc<Mutex<Vec<Span>>>);
+struct MacroArguments(Arc<Mutex<HashMap<BytePos, Vec<Span>>>>);
 
 impl EarlyLintPass for MacroArguments {
-    fn check_mac(&mut self, _: &EarlyContext<'_>, mac: &MacCall) {
-        let mut arguments = self.0.lock().unwrap();
-        arguments.push(mac.args.dspan.entire());
+    fn check_item(&mut self, cx: &EarlyContext<'_>, item: &rustc_ast::Item) {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(source_start(cx.sess(), item.span))
+            .or_default();
+    }
+
+    fn check_mac(&mut self, cx: &EarlyContext<'_>, mac: &MacCall) {
+        let span = mac.args.dspan.entire();
+        let mut arguments = vec![span];
         record_nested_macro_arguments(&mac.args.tokens, &mut arguments);
+        self.0
+            .lock()
+            .unwrap()
+            .entry(source_start(cx.sess(), span))
+            .or_default()
+            .extend(arguments);
     }
 }
 
@@ -154,8 +166,12 @@ fn macro_applicability(
     tcx: TyCtxt<'_>,
     hir_id: HirId,
     path_span: Span,
-    arguments: &[Span],
+    arguments: Option<&[Span]>,
 ) -> Applicability {
+    // Files parsed by an expansion such as `include!` may never reach the early pass.
+    let Some(arguments) = arguments else {
+        return Applicability::MaybeIncorrect;
+    };
     let mut containing_arguments = arguments
         .iter()
         .filter(|span| span.contains(path_span))
@@ -191,19 +207,9 @@ fn macro_applicability(
 
 #[derive(Default)]
 struct InconsistentQualification {
-    pending: Vec<(
-        HirId,
-        LocalModId,
-        Span,
-        Span,
-        String,
-        Span,
-        Span,
-        Ident,
-        Option<String>,
-        bool,
-    )>,
-    macro_arguments: Arc<Mutex<Vec<Span>>>,
+    // An empty import replacement means the existing use tree can be extended.
+    pending: Vec<(HirId, [Span; 4], String, Ident, String, bool)>,
+    macro_arguments: Arc<Mutex<HashMap<BytePos, Vec<Span>>>>,
     used_names: HashSet<(LocalModId, Symbol)>,
     globbed_modules: HashSet<DefId>,
     prelude_names: HashSet<Symbol>,
@@ -239,26 +245,29 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 cx.tcx,
                 hir_id,
                 path.span,
-                &self.macro_arguments.lock().unwrap(),
+                self.macro_arguments
+                    .lock()
+                    .unwrap()
+                    .get(&source_start(cx.sess(), path.span))
+                    .map(Vec::as_slice),
             );
             let shortening = shorten_path(cx, path, hir_id, span, note_span);
             let import = match &shortening {
-                Some((edit, name, Some((destination, replacement)))) => {
-                    Some((*destination, *edit, *name, Some(replacement.clone())))
-                }
+                Some((edit, name, Some(destination))) => cx
+                    .sess()
+                    .source_map()
+                    .span_to_snippet(*edit)
+                    .ok()
+                    .map(|replacement| (*destination, *edit, *name, replacement)),
                 Some((_, _, None)) => None,
                 None => additional_import(cx, path, hir_id, span, source_module, import_span),
             };
             let lint_node = cx.last_node_with_lint_attrs;
             if let Some((destination, edit, name, statement)) = import {
                 self.pending.push((
-                    lint_node,
-                    cx.tcx.parent_module(hir_id),
-                    span,
-                    note_span,
+                    hir_id,
+                    [span, note_span, destination, edit],
                     note,
-                    destination,
-                    edit,
                     name,
                     statement,
                     applicability == Applicability::MachineApplicable,
@@ -328,8 +337,8 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
         }
         let mut destinations = HashMap::new();
         let mut ambiguous = HashSet::new();
-        for (_, module, _, _, _, import_span, _, name, statement, _) in &self.pending {
-            let key = (*module, name.name);
+        for (hir_id, [_, _, import_span, _], _, name, statement, _) in &self.pending {
+            let key = (cx.tcx.parent_module(*hir_id), name.name);
             if destinations
                 .insert(key, (import_span, statement))
                 .is_some_and(|previous| previous != (import_span, statement))
@@ -341,47 +350,40 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
         // All findings for a use tree share the complete suggestion. Applying any one
         // of them imports each name once and uses every name it introduces.
         self.pending
-            .sort_by_key(|finding| (finding.5.lo(), finding.5.hi(), finding.9));
+            .sort_by_key(|(_, [_, _, destination, _], _, _, _, machine_applicable)| {
+                (destination.lo(), destination.hi(), *machine_applicable)
+            });
         for group in self
             .pending
-            .chunk_by(|left, right| left.5 == right.5 && left.9 == right.9)
+            .chunk_by(|left, right| left.1[2] == right.1[2] && left.5 == right.5)
         {
-            let can_fix = |finding: &(
-                HirId,
-                LocalModId,
-                Span,
-                Span,
-                String,
-                Span,
-                Span,
-                Ident,
-                Option<String>,
-                bool,
-            )| {
-                let (hir_id, module, _, _, _, destination, _, name, ref statement, _) = *finding;
-                let key = (module, name.name);
+            let can_fix = |finding: &(HirId, [Span; 4], String, Ident, String, bool)| {
+                let (hir_id, [_, _, destination, _], _, name, ref statement, _) = *finding;
+                let key = (cx.tcx.parent_module(hir_id), name.name);
                 let level = cx
                     .tcx
                     .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, hir_id);
                 !level.is_allow()
                     && !level.is_expect()
                     && !ambiguous.contains(&key)
-                    && (statement.is_some() && !destination.is_empty()
+                    && (!statement.is_empty() && !destination.is_empty()
                         || !self.used_names.contains(&key)
                             && !self.globbed_modules.contains(&key.0.to_def_id())
                             && !self.prelude_names.contains(&name.name))
             };
             let edits = import_edits(
                 cx,
-                group[0].5,
+                group[0].1[2],
                 group
                     .iter()
                     .filter(|finding| can_fix(finding))
-                    .map(|finding| (finding.6, finding.7, finding.8.as_deref()))
+                    .map(|(_, [_, _, _, edit], _, name, statement, _)| {
+                        (*edit, *name, statement.as_str())
+                    })
                     .collect(),
             );
             for finding in group {
-                let (hir_id, _, span, note_span, note, ..) = finding;
+                let (hir_id, [span, note_span, ..], note, _, _, machine_applicable) = finding;
                 let suggestion = edits.as_ref().filter(|_| can_fix(finding));
                 if suggestion.is_none()
                     && !cx
@@ -403,7 +405,7 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                             diag.multipart_suggestion(
                                 "import the name and shorten the qualified path",
                                 edits.clone(),
-                                if group[0].9 {
+                                if *machine_applicable {
                                     Applicability::MachineApplicable
                                 } else {
                                     Applicability::MaybeIncorrect
@@ -423,14 +425,8 @@ fn collect_use_names(
     names: &mut HashSet<(LocalModId, Symbol)>,
     globs: &mut HashSet<DefId>,
 ) {
-    if let UseKind::Glob = tree.kind {
-        globs.extend(
-            tree.prefix
-                .res
-                .iter()
-                .flatten()
-                .filter_map(|res| res.opt_def_id()),
-        );
+    if matches!(tree.kind, UseKind::Glob) {
+        globs.extend(tree.prefix.res.iter().flatten().filter_map(Res::opt_def_id));
     }
     if let Some(first) = tree.prefix.segments.first() {
         names.insert((module, first.ident.name));
@@ -494,7 +490,7 @@ fn shorten_path(
     hir_id: HirId,
     report_span: Span,
     note_span: Span,
-) -> Option<(Span, Ident, Option<(Span, String)>)> {
+) -> Option<(Span, Ident, Option<Span>)> {
     let tcx = cx.tcx;
     let module = tcx.parent_module(hir_id);
     let scopes = path_scopes(tcx, hir_id);
@@ -570,7 +566,7 @@ fn redirect_import(
     edit_span: Span,
     note_span: Span,
     target: (Ident, Res),
-) -> Option<(Span, String)> {
+) -> Option<Span> {
     let tcx = cx.tcx;
     let item = tcx
         .hir_get_module(module)
@@ -607,8 +603,7 @@ fn redirect_import(
         return None;
     }
     // Keep the qualifier import in use even if the path being shortened was its last use.
-    let prefix = cx.sess().source_map().span_to_snippet(edit_span).ok()?;
-    Some((tree.prefix.span, prefix))
+    Some(tree.prefix.span)
 }
 
 fn path_scopes(tcx: TyCtxt<'_>, hir_id: HirId) -> Vec<Node<'_>> {
@@ -671,7 +666,7 @@ fn additional_import(
     report_span: Span,
     source_module: DefId,
     import_span: Option<Span>,
-) -> Option<(Span, Span, Ident, Option<String>)> {
+) -> Option<(Span, Span, Ident, String)> {
     let tcx = cx.tcx;
     let module = tcx.parent_module(hir_id);
     let first = path.segments.first()?;
@@ -709,7 +704,7 @@ fn additional_import(
         && matching_source(cx, destination, edit_span)
         && !qualifier_is_imported(tcx, module, &scopes, first.ident.name)
     {
-        return Some((destination, edit_span, ident, None));
+        return Some((destination, edit_span, ident, String::new()));
     }
 
     // Keep an imported qualifier in use by using the original prefix in the new import.
@@ -722,22 +717,23 @@ fn additional_import(
         return None;
     }
     let destination = tcx.hir_get_module(module).0.spans.inject_use_span;
-    let indent = source_map.indentation_before(destination)?;
+    let padding = source_map.indentation_before(destination)?;
     matching_source(cx, destination, edit_span).then(|| {
         (
             destination,
             edit_span,
             ident,
-            Some(format!("use {prefix};\n{indent}")),
+            format!("use {prefix};\n{padding}"),
         )
     })
 }
 
 fn matching_source(cx: &LateContext<'_>, left: Span, right: Span) -> bool {
-    let source_map = cx.sess().source_map();
-    left.ctxt() == right.ctxt()
-        && source_map.lookup_source_file(left.lo()).start_pos
-            == source_map.lookup_source_file(right.lo()).start_pos
+    left.ctxt() == right.ctxt() && source_start(cx.sess(), left) == source_start(cx.sess(), right)
+}
+
+fn source_start(sess: &Session, span: Span) -> BytePos {
+    sess.source_map().lookup_source_file(span.lo()).start_pos
 }
 
 fn importable_name(
@@ -825,7 +821,7 @@ fn single_import_span(tree: &UseTree<'_>, source_module: DefId) -> Option<Span> 
 fn import_edits(
     cx: &LateContext<'_>,
     import_span: Span,
-    paths: Vec<(Span, Ident, Option<&str>)>,
+    paths: Vec<(Span, Ident, &str)>,
 ) -> Option<Vec<(Span, String)>> {
     let mut names = BTreeSet::new();
     let mut statements = BTreeSet::new();
@@ -833,10 +829,10 @@ fn import_edits(
         .into_iter()
         .map(|(span, name, statement)| {
             let name = name.to_string();
-            if let Some(statement) = statement {
-                statements.insert(statement);
-            } else {
+            if statement.is_empty() {
                 names.insert(name.clone());
+            } else {
+                statements.insert(statement);
             }
             (span, name)
         })
