@@ -1,0 +1,32 @@
+error: function definitions are not topologically sorted
+  --> $DIR/local_macro.rs:5:1
+   |
+LL | / fn callee() -> char {
+LL | |     macro_rules! value {
+LL | |         () => { 'a' };
+...  |
+LL | | }
+   | |_^ function `callee` should be defined after `main`
+   |
+   = help: move callee's definition to later in the module
+note: `callee` is called from `main` here
+  --> $DIR/local_macro.rs:13:19
+   |
+LL |     let _: char = callee();
+   |                   ^^^^^^^^
+   = note: requested on the command line with `-D non-topologically-sorted-functions`
+help: move the item after its predecessor
+   |
+LL | fn main() {
+LL |     let _: char = callee();
+LL ~ }
+LL + fn callee() -> char {
+LL +     macro_rules! value {
+LL +         () => { 'a' };
+LL +     }
+LL +     value!()
+LL + }
+   |
+
+error: aborting due to 1 previous error
+

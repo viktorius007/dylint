@@ -1,0 +1,19 @@
+warning: function definitions are not topologically sorted
+  --> $DIR/generated_macro_scope.rs:16:1
+   |
+LL | / fn callee() -> char {
+LL | |     value!()
+LL | | }
+   | |_^ function `callee` should be defined after `main`
+   |
+   = help: move callee's definition to later in the module
+   = help: move this item by hand
+note: `callee` is called from `main` here
+  --> $DIR/generated_macro_scope.rs:23:19
+   |
+LL |     let _: char = callee();
+   |                   ^^^^^^^^
+   = note: `#[warn(non_topologically_sorted_functions)]` on by default
+
+warning: 1 warning emitted
+

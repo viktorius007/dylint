@@ -770,16 +770,28 @@ impl NonTopologicallySortedFunctions {
     fn has_textual_macro_binding(source: &str) -> bool {
         // The HIR exposes macro definitions produced by active expansions. Also check
         // written declarations and imports, including ones disabled by cfg.
-        let tokens = Self::tokens(source);
+        let mut depth = 0;
+        let mut attribute = false;
         let mut previous = None;
-        for (kind, range) in tokens {
+        for (kind, range) in Self::tokens(source) {
+            let token = &source[range];
             match kind {
                 TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-                TokenKind::Ident if &source[range.clone()] == "macro_use" => return true,
-                TokenKind::Bang if previous == Some("macro_rules") => return true,
+                TokenKind::Pound if depth == 0 => attribute = true,
+                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+                    depth += 1;
+                }
+                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        attribute = false;
+                    }
+                }
+                TokenKind::Ident if attribute && token == "macro_use" => return true,
+                TokenKind::Bang if depth == 0 && previous == Some("macro_rules") => return true,
                 _ => {}
             }
-            previous = Some(&source[range]);
+            previous = Some(token);
         }
         false
     }
