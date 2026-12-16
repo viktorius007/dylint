@@ -15,10 +15,10 @@ fn main() {
 
 mod imported_qualifier {
     use std::env as environment;
-    use environment::VarError;
+    use std::env::VarError;
 
     pub fn check() {
         let _: Option<VarError> = None;
-        let _ = VarError::NotPresent;
+        let _ = environment::VarError::NotPresent;
     }
 }

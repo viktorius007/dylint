@@ -11,11 +11,10 @@ mod tests {
     }
 
     mod nested {
-        use tests::read;
         use crate::tests;
 
         pub fn check() -> u8 {
-            read()
+            tests::read()
         }
     }
 

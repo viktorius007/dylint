@@ -76,26 +76,6 @@ LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
    |
 
 warning: inconsistent qualification
-  --> $DIR/main.rs:21:24
-   |
-LL |         assert_eq!(Err(env::VarError::NotPresent), var("LD_PRELOAD"));
-   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-note: items from `std::env` were imported here
-  --> $DIR/main.rs:18:26
-   |
-LL |     use std::env::{self, var};
-   |                          ^^^
-help: import the name and shorten the qualified path
-   |
-LL ~     use env::VarError;
-LL ~     use std::env::{self, var};
-LL |
-LL |     fn foo() {
-LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
-   |
-
-warning: inconsistent qualification
   --> $DIR/main.rs:39:24
    |
 LL |         assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
@@ -126,10 +106,8 @@ LL |     use bar::baz;
    |     ^^^^^^^^^^^^^
 help: import the name and shorten the qualified path
    |
-LL ~     use bar::baz::qux;
-LL ~     #[expect(unused_imports)]
-LL |     use bar::baz;
-LL |
+LL +     use crate::relative_module_path::bar::baz::qux;
+LL + 
 LL |     fn foo() {
 LL ~         qux()
    |
@@ -194,5 +172,5 @@ LL |     fn foo() {
 LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
    |
 
-warning: 11 warnings emitted
+warning: 10 warnings emitted
 

@@ -15,9 +15,8 @@ mod tests {
     }
 
     mod nested {
-        use super::support::read;
         pub fn check() -> u8 {
-            read()
+            super::support::read()
         }
     }
 }
