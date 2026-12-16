@@ -610,7 +610,7 @@ fn library_build_source(source: &Path, target_directory: &Path) -> Result<PathBu
     Ok(destination)
 }
 
-fn copy_library_source(from: &Path, to: &Path, target: &Path) -> std::io::Result<()> {
+fn copy_library_source(from: &Path, to: &Path, target: &Path) -> Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let from = entry.path();
@@ -624,11 +624,11 @@ fn copy_library_source(from: &Path, to: &Path, target: &Path) -> std::io::Result
             copy_library_source(&from, &to, target)?;
         } else if entry.file_name() == "Cargo.lock" {
             // Cargo must be able to update a read-only lockfile or one linked outside the copy.
-            match fs::read(&from) {
-                Ok(contents) => fs::write(to, contents)?,
+            match fs::read_to_string(&from) {
+                Ok(contents) => fs_extra::file::write_all(to, &contents)?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound && kind.is_symlink() => {
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         } else if kind.is_symlink() {
             let link = fs::read_link(&from)?;
