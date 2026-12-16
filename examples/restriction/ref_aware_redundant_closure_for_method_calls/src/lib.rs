@@ -17,7 +17,7 @@ use clippy_utils::{
     get_parent_expr, is_adjusted,
     paths::{PathNS, lookup_path},
     res::{MaybeDef, MaybeResPath},
-    source::{snippet_opt, trim_span},
+    source::trim_span,
     sym,
     ty::is_copy,
 };
@@ -31,13 +31,14 @@ use rustc_hir::{
 };
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty::{
-    self, ClosureArgs, EarlyBinder, FnSig, GenericArg, GenericArgKind, GenericArgs, Region,
-    RegionKind, Ty, TyCtxt, TypeVisitableExt,
+    self, ClosureArgs, FnSig, GenericArg, GenericArgKind, Region, RegionKind, Ty, TyCtxt,
+    TypeVisitableExt, fast_reject::DeepRejectCtxt,
 };
-use rustc_span::{Ident, Span, Symbol, kw};
+use rustc_span::{Ident, Symbol, kw};
+use std::ops::ControlFlow;
 
 use rustc_middle::ty::adjustment::{
-    Adjust, Adjustment, AutoBorrow, AutoBorrowMutability, DerefAdjustKind, OverloadedDeref,
+    Adjust, Adjustment, AutoBorrow, AutoBorrowMutability, DerefAdjustKind,
 };
 
 dylint_linting::declare_late_lint! {
@@ -79,10 +80,18 @@ impl<'tcx> LateLintPass<'tcx> for RefAwareRedundantClosureForMethodCalls {
             && let Some(method_name) =
                 method_name_from_adjustments(cx, typeck.expr_adjustments(receiver))
             && let Some(parent_expr) = get_parent_expr(cx, expr)
-            && let ExprKind::MethodCall(parent_path, parent_receiver, _, span) = parent_expr.kind
+            && let ExprKind::MethodCall(combinator, parent_receiver, [closure_arg], span) =
+                parent_expr.kind
+            && closure_arg.hir_id == expr.hir_id
+            && matches!(combinator.ident.name, sym::map | sym::and_then)
+            && !parent_expr.span.from_expansion()
+            && !parent_receiver.span.from_expansion()
+            && unambiguous_scope(cx, expr.hir_id)
             && let parent_receiver_ty = cx.typeck_results().expr_ty(parent_receiver)
             && parent_receiver_ty.is_diag_item(cx, sym::Option)
+            && path.args.is_none()
             && let Some(method_def_id) = typeck.type_dependent_def_id(body.value.hir_id)
+            && stable(cx.tcx, method_def_id)
             && check_sig(
                 cx,
                 closure,
@@ -93,37 +102,22 @@ impl<'tcx> LateLintPass<'tcx> for RefAwareRedundantClosureForMethodCalls {
                 cx.sess().source_map(),
                 span.with_lo(parent_receiver.span.hi()),
             );
-            let args = typeck.node_args(body.value.hir_id);
-            let (name, resolved) = get_ufcs_type_name(cx, expr, method_def_id, args);
-            let method = Ident::new(path.ident.name, expr.span);
-            let function = format!("{name}::{method}");
-            let (span, replacement, applicability) = if resolved
-                && path.args.is_none()
-                && stable(cx.tcx, method_def_id)
-                && let Some((span, replacement)) = automatic_replacement(
-                    cx,
-                    parent_expr,
-                    expr,
-                    method_name,
-                    parent_method_call_span,
-                    &function,
-                ) {
-                (span, replacement, Applicability::MachineApplicable)
-            } else {
-                (
-                    parent_method_call_span,
-                    format!(".{method_name}().{}({function})", parent_path.ident.name),
-                    Applicability::MaybeIncorrect,
-                )
+            let Some(name) = get_ufcs_type_name(cx, expr, method_def_id) else {
+                return;
             };
+            if !projection_is_safe(cx, parent_receiver, parent_receiver_ty, method_name) {
+                return;
+            }
+            let method = Ident::new(path.ident.name, expr.span);
+            let combinator = combinator.ident.name;
             span_lint_and_sugg(
                 cx,
                 REF_AWARE_REDUNDANT_CLOSURE_FOR_METHOD_CALLS,
-                span,
+                parent_method_call_span,
                 "redundant closure",
                 "replace the closure with the method itself",
-                replacement,
-                applicability,
+                format!(".{method_name}().{combinator}({name}::{method})"),
+                Applicability::MachineApplicable,
             );
         }
     }
@@ -148,19 +142,6 @@ fn method_name_from_adjustments<'tcx>(
         ] => Some(match mutability {
             AutoBorrowMutability::Mut { .. } => "as_mut",
             AutoBorrowMutability::Not => "as_ref",
-        }),
-        [
-            Adjustment {
-                kind: Adjust::Deref(DerefAdjustKind::Overloaded(OverloadedDeref { .. })),
-                ..
-            },
-            Adjustment {
-                kind: Adjust::Borrow(AutoBorrow::Ref(mutability)),
-                ..
-            },
-        ] => Some(match mutability {
-            AutoBorrowMutability::Mut { .. } => "as_deref_mut",
-            AutoBorrowMutability::Not => "as_deref",
         }),
         _ => None,
     }
@@ -241,126 +222,85 @@ fn has_late_bound_to_non_late_bound_regions(from_sig: FnSig<'_>, to_sig: FnSig<'
         .any(|(from_ty, to_ty)| check_ty(from_ty, to_ty))
 }
 
-fn get_ufcs_type_name<'tcx>(
-    cx: &LateContext<'tcx>,
-    closure: &Expr<'_>,
-    method_def_id: DefId,
-    args: GenericArgs<'tcx>,
-) -> (String, bool) {
-    let assoc_item = cx.tcx.associated_item(method_def_id);
-    let def_id = assoc_item.container_id(cx.tcx);
-    if matches!(assoc_item.container, ty::AssocContainer::Trait) {
-        return (display_type_path(cx, closure, def_id).0, false);
+fn get_ufcs_type_name(cx: &LateContext<'_>, closure: &Expr<'_>, method: DefId) -> Option<String> {
+    let tcx = cx.tcx;
+    let item = tcx.associated_item(method);
+    if !matches!(item.container, ty::AssocContainer::InherentImpl) {
+        return None;
     }
-    let ty = cx
-        .tcx
-        .type_of(def_id)
+    let impl_ty = tcx
+        .type_of(item.container_id(tcx))
         .instantiate_identity()
         .skip_norm_wip();
-    match ty.kind() {
+    match impl_ty.kind() {
         ty::Adt(adt, _) => {
-            let (path, resolved) = display_type_path(cx, closure, adt.did());
-            // Type::method can be ambiguous when several inherent impls
-            // have the same method name for different instantiations.
-            let unique = cx
-                .tcx
+            let path = scoped_type_path(cx, closure, adt.did())?;
+            // Type::method can be ambiguous across specialized inherent impls.
+            let unique = tcx
                 .inherent_impls(adt.did())
                 .iter()
                 .flat_map(|&imp| {
-                    cx.tcx
-                        .associated_items(imp)
-                        .filter_by_name_unhygienic(assoc_item.name())
+                    tcx.associated_items(imp)
+                        .filter_by_name_unhygienic(item.name())
                 })
                 .count()
                 == 1;
-            let inherent = matches!(assoc_item.container, ty::AssocContainer::InherentImpl);
-            (path, resolved && unique && inherent)
+            unique.then_some(path)
         }
-        ty::Array(..)
-        | ty::Dynamic(..)
-        | ty::Never
-        | ty::RawPtr(_, _)
-        | ty::Ref(..)
-        | ty::Slice(_)
-        | ty::Tuple(_) => (
-            format!(
-                "<{}>",
-                EarlyBinder::bind(cx.tcx, ty)
-                    .instantiate(cx.tcx, args)
-                    .skip_norm_wip()
-            ),
-            false,
-        ),
         ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => {
-            let name = ty.to_string();
-            let sym = Symbol::intern(&name);
-            let tcx = cx.tcx;
+            let name = impl_ty.to_string();
+            let symbol = Symbol::intern(&name);
             let module = tcx.parent_module(closure.hir_id).to_local_def_id();
-            let shadowed = tcx
-                .module_children_local(module)
-                .iter()
-                .any(|child| child.ident.name == sym && child.res.ns() == Some(Namespace::TypeNS));
-            (name, !shadowed)
+            let shadowed = tcx.module_children_local(module).iter().any(|child| {
+                child.ident.name == symbol && child.res.ns() == Some(Namespace::TypeNS)
+            });
+            (!shadowed).then_some(name)
         }
-        _ => (ty.to_string(), false),
+        _ => None,
     }
 }
 
-fn automatic_replacement(
-    cx: &LateContext<'_>,
-    call: &Expr<'_>,
-    closure: &Expr<'_>,
+fn projection_is_safe<'tcx>(
+    cx: &LateContext<'tcx>,
+    receiver: &Expr<'_>,
+    option: Ty<'tcx>,
     projection: &str,
-    suffix: Span,
-    function: &str,
-) -> Option<(Span, String)> {
-    let ExprKind::MethodCall(combinator, receiver, [argument], _) = call.kind else {
-        return None;
-    };
-    let name = combinator.ident.name;
-    if !matches!(name, sym::map | sym::and_then)
-        || argument.hir_id != closure.hir_id
-        || call.span.from_expansion()
-        || receiver.span.from_expansion()
-        || !unambiguous_scope(cx, closure.hir_id)
-    {
-        return None;
-    }
+) -> bool {
     if projection == "copied" {
-        return Some((suffix, format!(".copied().{name}({function})")));
+        return true;
     }
-
-    let ty::Adt(adt, args) = cx.typeck_results().expr_ty(receiver).kind() else {
-        return None;
+    let ty::Adt(_, args) = option.kind() else {
+        return false;
     };
-    // Borrowing the original option instead of its moved payload can keep an
-    // owning value alive longer or mutate a place the original closure consumed.
+    // Borrowing a place or an owning payload can change mutation or drop timing.
     if receiver.is_syntactic_place_expr() || !is_copy(cx, args.type_at(0)) {
-        return None;
+        return false;
     }
-    let borrow = match projection {
-        "as_ref" => "&",
-        "as_mut" => "&mut ",
-        _ => return None,
-    };
-    // Call the inherent projection even when a trait defines a by-value method.
-    let option_path = scoped_type_path(cx, closure, adt.did())?;
-    let value = snippet_opt(cx, receiver.span)?;
-    Some((
-        call.span,
-        format!("{option_path}::{projection}({borrow}({value})).{name}({function})"),
-    ))
+    let tcx = cx.tcx;
+    let method = Symbol::intern(projection);
+    // Rust tries the by-value receiver first. For as_mut it also tries the
+    // shared borrow before the inherent method's mutable borrow.
+    let shared_option = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, option);
+    !tcx.all_traits_including_private().any(|trait_id| {
+        tcx.associated_items(trait_id)
+            .filter_by_name_unhygienic(method)
+            .any(ty::AssocItem::is_method)
+            && (trait_may_apply(tcx, trait_id, option)
+                || (projection == "as_mut" && trait_may_apply(tcx, trait_id, shared_option)))
+    })
 }
 
-fn display_type_path(cx: &LateContext<'_>, closure: &Expr<'_>, def_id: DefId) -> (String, bool) {
-    scoped_type_path(cx, closure, def_id).map_or_else(
-        || {
-            let path = cx.tcx.def_path_str(def_id);
-            let prefix = if def_id.is_local() { "crate::" } else { "" };
-            (format!("{prefix}{path}"), false)
-        },
-        |path| (path, true),
-    )
+fn trait_may_apply<'tcx>(tcx: TyCtxt<'tcx>, trait_id: DefId, receiver: Ty<'tcx>) -> bool {
+    let reject = DeepRejectCtxt::relate_rigid_infer(tcx);
+    tcx.for_each_relevant_impl(trait_id, receiver, |id| {
+        let impl_ty = tcx.type_of(id).instantiate_identity().skip_norm_wip();
+        if reject.types_may_unify(receiver, impl_ty) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 fn scoped_type_path(cx: &LateContext<'_>, expr: &Expr<'_>, mut target: DefId) -> Option<String> {

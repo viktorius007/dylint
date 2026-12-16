@@ -4,6 +4,7 @@
 #![deny(unused_qualifications)]
 
 use std::{
+    cell::Cell,
     ops::{Deref, DerefMut},
     path::Path,
     time::Duration,
@@ -29,7 +30,9 @@ impl<T> DerefMut for DerefMutExample<T> {
 
 fn main() {
     descriptors::tests::length_constraint();
-    let _ = Option::as_ref(&(Some(Duration::from_secs(2)))).map(Duration::as_secs);
+    drop_order();
+    shadowed_projection::check();
+    let _ = Some(Duration::from_secs(2)).as_ref().map(Duration::as_secs);
     let _ = std::fs::read_dir(Path::new("."))
         .ok()
         .and_then(|mut entries| entries.next())
@@ -69,10 +72,66 @@ mod descriptors {
     pub mod tests {
         pub fn length_constraint() {
             let length =
-                Option::as_ref(&(Some(crate::vocabulary::LengthConstraint))).map(crate::vocabulary::LengthConstraint::max_len);
+                Some(crate::vocabulary::LengthConstraint).as_ref().map(crate::vocabulary::LengthConstraint::max_len);
             assert_eq!(length, Some(42));
             let _ = Some(crate::vocabulary::LengthConstraint)
                 .map(|constraint| constraint.default_value::<u32>());
         }
+    }
+}
+
+struct DropOrder<'a>(&'a Cell<bool>);
+
+impl DropOrder<'_> {
+    fn read(&self) -> bool {
+        self.0.get()
+    }
+}
+
+impl Drop for DropOrder<'_> {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+fn drop_order() {
+    let dropped = Cell::new(false);
+    let actual = (
+        Some(DropOrder(&dropped)).map(|value| value.read()),
+        dropped.get(),
+    );
+    assert_eq!(actual, (Some(false), true));
+
+    #[cfg_attr(
+        dylint_lib = "ref_aware_redundant_closure_for_method_calls",
+        expect(ref_aware_redundant_closure_for_method_calls)
+    )]
+    let _ = Some(DropOrder(&dropped)).map(|value| value.read());
+}
+
+mod shadowed_projection {
+    #[derive(Clone, Copy)]
+    struct Value(u32);
+
+    impl Value {
+        fn read(&self) -> u32 {
+            self.0
+        }
+    }
+
+    trait ByValue {
+        fn as_ref(self) -> Option<&'static Value>;
+    }
+
+    impl ByValue for Option<Value> {
+        fn as_ref(self) -> Option<&'static Value> {
+            None
+        }
+    }
+
+    pub fn check() {
+        let actual = Some(Value(1)).map(|value| value.read());
+        assert_eq!(actual, Some(1));
+        assert!(Some(Value(1)).as_ref().is_none());
     }
 }

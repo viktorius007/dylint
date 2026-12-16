@@ -1,52 +1,30 @@
 warning: redundant closure
-  --> $DIR/ref_aware.rs:32:13
+  --> $DIR/ref_aware.rs:35:41
    |
 LL |     let _ = Some(Duration::from_secs(2)).map(|duration| duration.as_secs());
-   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `Option::as_ref(&(Some(Duration::from_secs(2)))).map(Duration::as_secs)`
+   |                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_ref().map(Duration::as_secs)`
    |
    = note: `#[warn(ref_aware_redundant_closure_for_method_calls)]` on by default
 
 warning: redundant closure
-  --> $DIR/ref_aware.rs:35:9
-   |
-LL |         .and_then(|mut entries| entries.next())
-   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_mut().and_then(Iterator::next)`
-
-warning: redundant closure
-  --> $DIR/ref_aware.rs:38:36
-   |
-LL |     let _ = Some(String::from("a")).map(|s| s.is_empty());
-   |                                    ^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_ref().map(String::is_empty)`
-
-warning: redundant closure
-  --> $DIR/ref_aware.rs:39:36
-   |
-LL |     let _ = Some(String::from("a")).map(|s| s.to_uppercase());
-   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_deref().map(str::to_uppercase)`
-
-warning: redundant closure
-  --> $DIR/ref_aware.rs:40:49
-   |
-LL |     let _ = Some(DerefMutExample { value: 'a' }).map(|mut x| x.make_ascii_uppercase());
-   |                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_deref_mut().map(char::make_ascii_uppercase)`
-
-warning: redundant closure
-  --> $DIR/ref_aware.rs:42:42
+  --> $DIR/ref_aware.rs:45:42
    |
 LL |     let _ = "a".chars().peekable().peek().map(|c| c.is_uppercase());
    |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.copied().map(char::is_uppercase)`
 
 warning: redundant closure
-  --> $DIR/ref_aware.rs:72:17
+  --> $DIR/ref_aware.rs:75:58
    |
 LL |                 Some(crate::vocabulary::LengthConstraint).map(|constraint| constraint.max_len());
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `Option::as_ref(&(Some(crate::vocabulary::LengthConstraint))).map(crate::vocabulary::LengthConstraint::max_len)`
+   |                                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_ref().map(crate::vocabulary::LengthConstraint::max_len)`
 
-warning: redundant closure
-  --> $DIR/ref_aware.rs:75:17
+warning: this lint expectation is unfulfilled
+  --> $DIR/ref_aware.rs:107:16
    |
-LL |                 .map(|constraint| constraint.default_value::<u32>());
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace the closure with the method itself: `.as_ref().map(crate::vocabulary::LengthConstraint::default_value)`
+LL |         expect(ref_aware_redundant_closure_for_method_calls)
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unfulfilled_lint_expectations)]` on by default
 
-warning: 8 warnings emitted
+warning: 4 warnings emitted
 

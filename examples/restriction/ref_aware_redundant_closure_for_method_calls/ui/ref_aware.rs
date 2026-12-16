@@ -4,6 +4,7 @@
 #![deny(unused_qualifications)]
 
 use std::{
+    cell::Cell,
     ops::{Deref, DerefMut},
     path::Path,
     time::Duration,
@@ -29,6 +30,8 @@ impl<T> DerefMut for DerefMutExample<T> {
 
 fn main() {
     descriptors::tests::length_constraint();
+    drop_order();
+    shadowed_projection::check();
     let _ = Some(Duration::from_secs(2)).map(|duration| duration.as_secs());
     let _ = std::fs::read_dir(Path::new("."))
         .ok()
@@ -74,5 +77,61 @@ mod descriptors {
             let _ = Some(crate::vocabulary::LengthConstraint)
                 .map(|constraint| constraint.default_value::<u32>());
         }
+    }
+}
+
+struct DropOrder<'a>(&'a Cell<bool>);
+
+impl DropOrder<'_> {
+    fn read(&self) -> bool {
+        self.0.get()
+    }
+}
+
+impl Drop for DropOrder<'_> {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+fn drop_order() {
+    let dropped = Cell::new(false);
+    let actual = (
+        Some(DropOrder(&dropped)).map(|value| value.read()),
+        dropped.get(),
+    );
+    assert_eq!(actual, (Some(false), true));
+
+    #[cfg_attr(
+        dylint_lib = "ref_aware_redundant_closure_for_method_calls",
+        expect(ref_aware_redundant_closure_for_method_calls)
+    )]
+    let _ = Some(DropOrder(&dropped)).map(|value| value.read());
+}
+
+mod shadowed_projection {
+    #[derive(Clone, Copy)]
+    struct Value(u32);
+
+    impl Value {
+        fn read(&self) -> u32 {
+            self.0
+        }
+    }
+
+    trait ByValue {
+        fn as_ref(self) -> Option<&'static Value>;
+    }
+
+    impl ByValue for Option<Value> {
+        fn as_ref(self) -> Option<&'static Value> {
+            None
+        }
+    }
+
+    pub fn check() {
+        let actual = Some(Value(1)).map(|value| value.read());
+        assert_eq!(actual, Some(1));
+        assert!(Some(Value(1)).as_ref().is_none());
     }
 }
