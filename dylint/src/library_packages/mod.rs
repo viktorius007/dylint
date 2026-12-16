@@ -510,8 +510,7 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
                     || path.starts_with(home.join("registry/src"))
             })
         };
-        let _lock_directory;
-        if package.id.is_git() || cached_source(&package.root) {
+        let lock_directory = if package.id.is_git() || cached_source(&package.root) {
             // Cargo resolves build-dir independently of --target-dir. Ask Cargo to resolve
             // its configuration in the checkout, using the same target as the build so its
             // default build directory already includes the Git revision.
@@ -531,9 +530,8 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
                     .file_name()
                     .context("Library target directory has no name")?;
                 let directory = directory.into_std_path_buf();
-                let normalized = directory
-                    .canonicalize()
-                    .unwrap_or_else(|_| directory.clone());
+                let normalized =
+                    dunce::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
                 let build_directory = if cached_source(&normalized) {
                     package.target_directory.clone()
                 } else {
@@ -541,12 +539,14 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
                 };
                 command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
             }
-            _lock_directory = library_build_lockfile(
+            library_build_lockfile(
                 &mut command,
                 &package.root,
                 metadata.workspace_root.as_std_path(),
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
         let filename = library_plain_filename(&package.lib_name);
         let manifest = package.root.join("Cargo.toml");
         let host = parse_toolchain(&package.toolchain).map(|(_, target)| target);
@@ -562,6 +562,7 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             host.as_deref(),
             &package.lib_name,
         )?;
+        drop(lock_directory);
         copy_library_if_changed(&plain_path, &path)?;
     }
 
