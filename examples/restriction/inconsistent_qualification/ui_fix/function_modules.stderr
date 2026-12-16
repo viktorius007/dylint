@@ -1,0 +1,171 @@
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:11:27
+   |
+LL |         let permissions = metadata("source").unwrap().permissions();
+   |                           ^^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:6:5
+   |
+LL |     use std::fs::metadata;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   = note: requested on the command line with `-D inconsistent-qualification`
+help: call the functions through their module
+   |
+LL ~ 
+LL |     pub fn run() {
+LL ~         let permissions = fs::metadata("source").unwrap().permissions();
+LL |         fs::create_dir_all("directory").unwrap();
+LL |         fs::copy("source", "destination").unwrap();
+LL ~         fs::set_permissions("destination", permissions).unwrap();
+LL ~         fs::remove_file("destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:14:9
+   |
+LL |         set_permissions("destination", permissions).unwrap();
+   |         ^^^^^^^^^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:6:5
+   |
+LL |     use std::fs::metadata;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+help: call the functions through their module
+   |
+LL ~ 
+LL |     pub fn run() {
+LL ~         let permissions = fs::metadata("source").unwrap().permissions();
+LL |         fs::create_dir_all("directory").unwrap();
+LL |         fs::copy("source", "destination").unwrap();
+LL ~         fs::set_permissions("destination", permissions).unwrap();
+LL ~         fs::remove_file("destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:15:9
+   |
+LL |         remove_file("destination").unwrap();
+   |         ^^^^^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:6:5
+   |
+LL |     use std::fs::metadata;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+help: call the functions through their module
+   |
+LL ~ 
+LL |     pub fn run() {
+LL ~         let permissions = fs::metadata("source").unwrap().permissions();
+LL |         fs::create_dir_all("directory").unwrap();
+LL |         fs::copy("source", "destination").unwrap();
+LL ~         fs::set_permissions("destination", permissions).unwrap();
+LL ~         fs::remove_file("destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:23:9
+   |
+LL |         metadata("source").unwrap();
+   |         ^^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:20:5
+   |
+LL |     use std::fs::metadata;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+help: call the functions through their module
+   |
+LL ~     use std::fs;
+LL |
+LL |     pub fn run() {
+LL ~         fs::metadata("source").unwrap();
+LL ~         fs::copy("source", "destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:24:9
+   |
+LL |         std::fs::copy("source", "destination").unwrap();
+   |         ^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:20:5
+   |
+LL |     use std::fs::metadata;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+help: call the functions through their module
+   |
+LL ~     use std::fs;
+LL |
+LL |     pub fn run() {
+LL ~         fs::metadata("source").unwrap();
+LL ~         fs::copy("source", "destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:33:9
+   |
+LL |         metadata("source").unwrap();
+   |         ^^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:29:19
+   |
+LL |     use std::fs::{File, metadata};
+   |                   ^^^^
+help: call the functions through their module
+   |
+LL ~     use std::fs::{self, File};
+LL |
+LL |     pub fn run() {
+LL |         let _ = File::open("source").unwrap();
+LL ~         fs::metadata("source").unwrap();
+LL ~         fs::copy("source", "destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:34:9
+   |
+LL |         std::fs::copy("source", "destination").unwrap();
+   |         ^^^^^^^
+   |
+note: items from `std::fs` were imported here
+  --> $DIR/function_modules.rs:29:19
+   |
+LL |     use std::fs::{File, metadata};
+   |                   ^^^^
+help: call the functions through their module
+   |
+LL ~     use std::fs::{self, File};
+LL |
+LL |     pub fn run() {
+LL |         let _ = File::open("source").unwrap();
+LL ~         fs::metadata("source").unwrap();
+LL ~         fs::copy("source", "destination").unwrap();
+   |
+
+error: inconsistent qualification
+  --> $DIR/function_modules.rs:43:17
+   |
+LL |         let _: &std::path::Path = "two".as_ref();
+   |                 ^^^^^^^^^^^^^^^
+   |
+note: items from `std::path` were imported here
+  --> $DIR/function_modules.rs:39:5
+   |
+LL |     use std::path::PathBuf;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::path::{PathBuf, Path};
+LL |
+LL |     pub fn run() {
+LL |         let _: PathBuf = "one".into();
+LL ~         let _: &Path = "two".as_ref();
+   |
+
+error: aborting due to 8 previous errors
+

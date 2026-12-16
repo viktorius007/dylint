@@ -5,11 +5,11 @@
 
 #[cfg(not(alternate))]
 mod enabled {
-    use std::env::var;
+    use std::env::VarError;
 
     pub fn check() {
-        let _ = var("PATH");
-        assert_eq!(std::env::var("PATH"), var("PATH"));
+        let _ = VarError::NotPresent;
+        assert_eq!(std::env::VarError::NotPresent, VarError::NotPresent);
     }
 }
 

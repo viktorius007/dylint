@@ -1,14 +1,14 @@
 error: inconsistent qualification
   --> $DIR/shared_configuration.rs:12:20
    |
-LL |         assert_eq!(std::env::var("PATH"), var("PATH"));
-   |                    ^^^^^^^^^^^^^ help: use the name in scope: `var`
+LL |         assert_eq!(std::env::VarError::NotPresent, VarError::NotPresent);
+   |                    ^^^^^^^^^^^^^^^^^^ help: use the name in scope: `VarError`
    |
-note: `std::env::var` was imported here
+note: `std::env::VarError` was imported here
   --> $DIR/shared_configuration.rs:8:5
    |
-LL |     use std::env::var;
-   |     ^^^^^^^^^^^^^^^^^^
+LL |     use std::env::VarError;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
    = note: requested on the command line with `-D inconsistent-qualification`
 
 error: aborting due to 1 previous error

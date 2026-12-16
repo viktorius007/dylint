@@ -71,16 +71,39 @@ dylint_linting::__maybe_mangle! {
 dylint_linting::declare_lint! {
     /// ### What it does
     ///
-    /// Checks that a module's items are either imported or qualified with the module's path, but
-    /// not both.
+    /// Checks paths where imports and qualified uses are mixed for items from the
+    /// same module. Use a parent module for function calls and import other items
+    /// directly.
     ///
     /// ### Why is this bad?
     ///
-    /// Mixing the two styles can lead to confusing code.
+    /// A module-qualified call shows where the function comes from. Direct imports keep
+    /// type and constant names short.
     ///
     /// ### Known problems
     ///
     /// - Re-exports may not be handled correctly.
+    ///
+    /// ### Automatic fixes
+    ///
+    /// For functions, the lint replaces direct imports and bare calls with a parent
+    /// module import and module-qualified calls. It reuses the module import when
+    /// one is already in scope. For other items, it can use an existing name or add
+    /// a rooted import alongside the existing imports and shorten the corresponding
+    /// paths. Findings that share an import carry the same complete edit.
+    ///
+    /// Use `cargo dylint --fix --lib inconsistent_qualification` to apply
+    /// machine-applicable suggestions.
+    ///
+    /// The lint skips paths that require qualification to preserve name resolution or
+    /// an existing import's lint expectations. It also skips paths that rely on a
+    /// conditional import outside their own configuration. It adds imports for
+    /// structs, enums, unions, type aliases, constants, statics and modules
+    /// with a single namespace binding.
+    ///
+    /// Suggestions inside macro arguments are machine-applicable when the lint
+    /// identifies the macro as coming from `core`, `std` or `alloc`. Other macro
+    /// arguments get suggestions marked `MaybeIncorrect` for manual review.
     ///
     /// ### Example
     ///
@@ -94,19 +117,21 @@ dylint_linting::declare_lint! {
     /// Instead, either use:
     ///
     /// ```rust
-    /// use std::env::{var, VarError};
+    /// use std::env::{self, VarError};
     /// fn main() {
-    ///     assert_eq!(var("LD_PRELOAD"), Err(VarError::NotPresent));
+    ///     assert_eq!(env::var("LD_PRELOAD"), Err(VarError::NotPresent));
     /// }
     /// ```
     ///
     /// Or use:
     ///
     /// ```rust
-    /// assert_eq!(
-    ///     std::env::var("LD_PRELOAD"),
-    ///     Err(std::env::VarError::NotPresent)
-    /// );
+    /// use std::env;
+    /// use std::env::VarError;
+    ///
+    /// fn main() {
+    ///     assert_eq!(env::var("LD_PRELOAD"), Err(VarError::NotPresent));
+    /// }
     /// ```
     pub INCONSISTENT_QUALIFICATION,
     Warn,
@@ -216,6 +241,9 @@ struct InconsistentQualification {
     edited_qualifiers: HashMap<Span, (LocalModId, Symbol, DefId)>,
     globbed_modules: HashSet<DefId>,
     prelude_names: HashSet<Symbol>,
+    qualified_functions: HashSet<(DefId, Symbol, DefId)>,
+    bare_functions: HashMap<(LocalModId, DefId), Vec<(HirId, Ident, Applicability)>>,
+    mixed_modules: HashMap<(LocalModId, DefId), (Span, Vec<(HirId, Span, Ident, Applicability)>)>,
 }
 
 impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
@@ -234,23 +262,24 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
         // `path.span.in_derive_expansion()` isn't sufficient to prevent false positives.
         // A derive can give a path it writes the span of the attribute that asked for it
         // (`thiserror`'s `#[from]`), so the span is no expansion; the impl it writes is marked.
-        if !path.span.from_expansion()
+        let node = cx.tcx.hir_node(hir_id);
+        let is_import = matches!(
+            node,
+            Node::Item(Item {
+                kind: ItemKind::Use(..),
+                ..
+            }) | Node::NestedUseTree(_)
+        );
+        let is_source = !is_import
+            && !path.span.from_expansion()
             && !in_automatically_derived(cx.tcx, hir_id)
             && !cx
                 .tcx
                 .hir_parent_iter(hir_id)
-                .any(|(hir_id, _)| cx.tcx.hir_span(hir_id).in_derive_expansion())
-            && !matches!(
-                cx.tcx.hir_node(hir_id),
-                Node::Item(Item {
-                    kind: ItemKind::Use(..),
-                    ..
-                }) | Node::NestedUseTree(_)
-            )
-            && let Some((span, note_span, note, source_module, import_span)) =
-                find_qualification(cx, path, hir_id)
-        {
-            let applicability = macro_applicability(
+                .any(|(hir_id, _)| cx.tcx.hir_span(hir_id).in_derive_expansion());
+        let module = cx.tcx.parent_module(hir_id);
+        let applicability = || {
+            macro_applicability(
                 cx.tcx,
                 hir_id,
                 path.span,
@@ -259,7 +288,56 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                     .unwrap()
                     .get(&source_start(cx.sess(), path.span))
                     .map(Vec::as_slice),
-            );
+            )
+        };
+        let function = matches!(path.res, Res::Def(DefKind::Fn, _));
+        if !is_import
+            && let ([segment], Res::Def(DefKind::Fn, function)) = (path.segments, path.res)
+        {
+            self.bare_functions
+                .entry((module, function))
+                .or_default()
+                .push((
+                    hir_id,
+                    segment.ident,
+                    if is_source {
+                        applicability()
+                    } else {
+                        Applicability::Unspecified
+                    },
+                ));
+        }
+        if let ([.., qualifier, last], Res::Def(DefKind::Fn, function)) = (path.segments, path.res)
+            && let Some(module) = qualifier.res.mod_def_id()
+            && module.is_local()
+        {
+            self.qualified_functions
+                .insert((module, last.ident.name, function));
+        }
+        if is_source
+            && let Some((span, note_span, note, source_module, import_span)) =
+                find_qualification(cx, path, hir_id)
+        {
+            let applicability = applicability();
+            let (_, qualified_functions) = self
+                .mixed_modules
+                .entry((module, source_module))
+                .or_insert((note_span, Vec::new()));
+            if function {
+                if let [first, .., qualifier, _] = path.segments
+                    && qualifier.res.mod_def_id() == Some(source_module)
+                    && first.ident.name != kw::Super
+                    && private_qualifier(cx.tcx, hir_id, first).is_none()
+                {
+                    qualified_functions.push((
+                        hir_id,
+                        first.ident.span.with_hi(qualifier.ident.span.hi()),
+                        qualifier.ident,
+                        applicability,
+                    ));
+                }
+                return;
+            }
             let shortening = shorten_path(cx, path, hir_id, span);
             let import = if shortening.is_none() {
                 additional_import(cx, path, hir_id, span, source_module, import_span)
@@ -339,6 +417,13 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                         .map(|child| child.ident.name),
                 );
             }
+            collect_function_import_references(
+                cx.tcx,
+                module.to_def_id(),
+                None,
+                tree,
+                &mut self.qualified_functions,
+            );
             collect_use_names(
                 tree,
                 module,
@@ -349,6 +434,11 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
     }
 
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
+        let mut mixed: Vec<_> = self.mixed_modules.iter().collect();
+        mixed.sort_by_key(|(_, (note, _))| note.lo());
+        for (&(module, source), (note, qualified)) in mixed {
+            self.report_function_edits(cx, module, source, *note, qualified);
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -444,6 +534,328 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 );
             }
         }
+    }
+}
+
+impl InconsistentQualification {
+    fn report_function_edits(
+        &self,
+        cx: &LateContext<'_>,
+        module: LocalModId,
+        source: DefId,
+        note: Span,
+        qualified: &[(HirId, Span, Ident, Applicability)],
+    ) {
+        let tcx = cx.tcx;
+        if self.globbed_modules.contains(&module.to_def_id()) {
+            return;
+        }
+        let Some(name) = tcx.opt_item_name(source) else {
+            return;
+        };
+        let res = Res::Def(DefKind::Mod, source);
+        let mut names = tcx
+            .module_children_local(module.to_local_def_id())
+            .iter()
+            .filter(|child| child.ident.name == name);
+        let imported = match names.next() {
+            Some(child) if child.res.mod_def_id() == Some(source) && names.next().is_none() => true,
+            Some(_) => return,
+            None if self.used_names.contains(&(module, name))
+                || self.prelude_names.contains(&name)
+                || tcx
+                    .resolutions(())
+                    .ambig_module_children
+                    .get(&module.to_local_def_id())
+                    .is_some_and(|children| {
+                        children.iter().any(|child| {
+                            child.main.ident.name == name || child.second.ident.name == name
+                        })
+                    })
+                || tcx.resolutions(()).stripped_cfg_items.iter().any(|item| {
+                    item.parent_scope == module.to_def_id() && item.ident.name == name
+                }) =>
+            {
+                return;
+            }
+            None => false,
+        };
+        let Some((mut edits, bindings)) = function_import_edits(cx, module, source, imported)
+        else {
+            return;
+        };
+
+        if edits.is_empty() {
+            let Some(&(_, span, _, _)) = qualified.first() else {
+                return;
+            };
+            if !imported {
+                let Some(path) = rooted_module_path(cx, source) else {
+                    return;
+                };
+                let Some(edit) = import_destination(cx, module, span, &format!("use {path};"))
+                else {
+                    return;
+                };
+                edits.push(edit);
+            }
+        }
+
+        let mut findings = Vec::new();
+        let mut machine_applicable = true;
+        for (imported_name, original, id) in bindings {
+            if self
+                .qualified_functions
+                .contains(&(module.to_def_id(), imported_name, id))
+            {
+                return;
+            }
+            let Some(paths) = self.bare_functions.get(&(module, id)) else {
+                return;
+            };
+            let mut found = false;
+            for &(hir_id, ident, applicability) in paths {
+                if ident.name != imported_name {
+                    continue;
+                }
+                if applicability == Applicability::Unspecified
+                    || !matching_source(cx, note, ident.span)
+                    || !module_name_available(tcx, module, res, name, hir_id, ident.span, imported)
+                    || path_scopes(tcx, hir_id).iter().any(|node| {
+                        matches!(node, Node::Block(block) if block_bindings(tcx, block, module.to_def_id())
+                            .iter().any(|(binding, ..)| binding.name == imported_name))
+                    })
+                {
+                    return;
+                }
+                found = true;
+                machine_applicable &= applicability == Applicability::MachineApplicable;
+                edits.push((ident.span, format!("{name}::{original}")));
+                findings.push((hir_id, ident.span));
+            }
+            if !found {
+                return;
+            }
+        }
+        for &(hir_id, span, qualifier, applicability) in qualified {
+            if span.lo() == qualifier.span.lo() {
+                continue;
+            }
+            if !matching_source(cx, note, span)
+                || !module_name_available(tcx, module, res, name, hir_id, span, imported)
+            {
+                return;
+            }
+            machine_applicable &= applicability == Applicability::MachineApplicable;
+            edits.push((span, name.to_string()));
+            findings.push((hir_id, span));
+        }
+        edits.sort_by_key(|(span, _)| (span.lo(), span.hi()));
+        edits.dedup();
+        findings.sort_by_key(|(_, span)| (span.lo(), span.hi()));
+        findings.dedup_by_key(|(_, span)| *span);
+        let applicability = if machine_applicable {
+            Applicability::MachineApplicable
+        } else {
+            Applicability::MaybeIncorrect
+        };
+        let note_message = format!(
+            "items from `{}` were imported here",
+            path_to_string(&cx.get_def_path(source))
+        );
+        for (hir_id, span) in findings {
+            let level = tcx.lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, hir_id);
+            span_lint_hir_and_then(
+                cx,
+                INCONSISTENT_QUALIFICATION,
+                hir_id,
+                span,
+                "inconsistent qualification",
+                |diag| {
+                    diag.span_note(note, note_message.clone());
+                    if !level.is_expect() {
+                        diag.multipart_suggestion(
+                            "call the functions through their module",
+                            edits.clone(),
+                            applicability,
+                        );
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn module_name_available(
+    tcx: TyCtxt<'_>,
+    module: LocalModId,
+    res: Res,
+    name: Symbol,
+    hir_id: HirId,
+    span: Span,
+    imported: bool,
+) -> bool {
+    let ident = Ident::new(name, span);
+    let scopes = path_scopes(tcx, hir_id);
+    if imported {
+        binding_is_visible(tcx, &scopes, module.to_def_id(), ident, res, hir_id)
+    } else {
+        !scopes
+            .iter()
+            .any(|&node| scope_has_name(tcx, node, module.to_def_id(), ident))
+    }
+}
+
+fn function_import_edits(
+    cx: &LateContext<'_>,
+    module: LocalModId,
+    source: DefId,
+    mut imported: bool,
+) -> Option<(Vec<(Span, String)>, Vec<(Symbol, Ident, DefId)>)> {
+    let tcx = cx.tcx;
+    let map = cx.sess().source_map();
+    let mut edits = Vec::new();
+    let mut bindings = Vec::new();
+    for &id in tcx.hir_get_module(module).0.item_ids {
+        let item = tcx.hir_item(id);
+        let ItemKind::Use(tree) = &item.kind else {
+            continue;
+        };
+        if item.span.from_expansion()
+            || !item.vis_span.is_empty()
+            || !tcx.hir_attrs(item.hir_id()).is_empty()
+        {
+            continue;
+        }
+        let mut remaining = Vec::new();
+        let prefix = match tree.kind {
+            UseKind::Single(_) => {
+                let [.., parent, _] = tree.prefix.segments else {
+                    continue;
+                };
+                if parent.res.mod_def_id() != Some(source) {
+                    continue;
+                }
+                parent.ident.span
+            }
+            UseKind::Nested { .. } => {
+                if tree
+                    .prefix
+                    .segments
+                    .last()
+                    .and_then(|segment| segment.res.mod_def_id())
+                    != Some(source)
+                {
+                    continue;
+                }
+                tree.prefix.span
+            }
+            UseKind::Glob => continue,
+        };
+        let leaves = match tree.kind {
+            UseKind::Nested { items } => items.iter().map(|(leaf, ..)| leaf).collect(),
+            _ => vec![tree],
+        };
+        let previous = bindings.len();
+        for leaf in leaves {
+            let UseKind::Single(binding) = leaf.kind else {
+                return None;
+            };
+            let original = leaf.prefix.segments.last()?.ident;
+            if let Some(id) = leaf.prefix.res.iter().flatten().find_map(|res| match res {
+                Res::Def(DefKind::Fn, id) => Some(*id),
+                _ => None,
+            }) {
+                if binding.name.as_str() == "_" {
+                    return None;
+                }
+                bindings.push((binding.name, original, id));
+            } else {
+                let leaf_span = leaf
+                    .prefix
+                    .span
+                    .with_hi(binding.span.hi().max(leaf.prefix.span.hi()));
+                remaining.push(map.span_to_snippet(leaf_span).ok()?);
+            }
+        }
+        if bindings.len() == previous {
+            continue;
+        }
+        let original = map.span_to_snippet(item.span).ok()?;
+        if original.contains("//") || original.contains("/*") {
+            return None;
+        }
+        if !imported {
+            remaining.insert(0, "self".to_owned());
+            imported = true;
+        }
+        let replacement = match remaining.as_slice() {
+            [] => {
+                let next = map.next_point(item.span);
+                let indent = map.indentation_before(item.span)?;
+                let before = map.span_to_prev_source(item.span).ok()?;
+                if map.span_to_snippet(next).ok()? != "\n"
+                    || !before.ends_with(&format!("\n{indent}"))
+                {
+                    return None;
+                }
+                let lo = item.span.lo() - BytePos(u32::try_from(indent.len()).ok()?);
+                edits.push((item.span.with_lo(lo).with_hi(next.hi()), String::new()));
+                continue;
+            }
+            [only] if only == "self" => format!("use {};", rooted_module_path(cx, source)?),
+            [only] => format!("use {}::{only};", rooted_module_path(cx, source)?),
+            _ => format!(
+                "use {}::{{{}}};",
+                rooted_module_path(cx, source)?,
+                remaining.join(", ")
+            ),
+        };
+        if !matching_source(cx, prefix, item.span) {
+            return None;
+        }
+        edits.push((item.span, replacement));
+    }
+    Some((edits, bindings))
+}
+
+fn collect_function_import_references(
+    tcx: TyCtxt<'_>,
+    module: DefId,
+    parent: Option<DefId>,
+    tree: &UseTree<'_>,
+    references: &mut HashSet<(DefId, Symbol, DefId)>,
+) {
+    let resolve = |segments: &[PathSegment<'_>]| {
+        segments.iter().fold(parent, |base, segment| {
+            segment
+                .res
+                .mod_def_id()
+                .or_else(|| match segment.ident.name {
+                    kw::Crate => Some(CRATE_DEF_ID.to_def_id()),
+                    kw::SelfLower => Some(base.unwrap_or(module)),
+                    kw::Super => tcx.opt_parent(base.unwrap_or(module)),
+                    _ => None,
+                })
+        })
+    };
+    match tree.kind {
+        UseKind::Nested { items } => {
+            let prefix = resolve(tree.prefix.segments);
+            for (child, ..) in items {
+                collect_function_import_references(tcx, module, prefix, child, references);
+            }
+        }
+        UseKind::Single(_) => {
+            if let [prefix @ .., last] = tree.prefix.segments
+                && let Some(parent) = resolve(prefix)
+                && parent.is_local()
+                && let Some(Res::Def(DefKind::Fn, function)) = tree.prefix.res.value_ns
+            {
+                references.insert((parent, last.ident.name, function));
+            }
+        }
+        UseKind::Glob => {}
     }
 }
 
@@ -824,7 +1236,6 @@ fn importable_name(
                         | DefKind::Enum
                         | DefKind::TyAlias
                         | DefKind::Union
-                        | DefKind::Fn
                         | DefKind::Const
                         | DefKind::Static { .. }
                         | DefKind::Mod,

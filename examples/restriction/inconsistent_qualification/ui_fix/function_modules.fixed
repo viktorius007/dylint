@@ -1,0 +1,45 @@
+// run-rustfix
+// rustfix-only-machine-applicable
+
+mod imported {
+    use std::fs;
+    pub fn run() {
+        let permissions = fs::metadata("source").unwrap().permissions();
+        fs::create_dir_all("directory").unwrap();
+        fs::copy("source", "destination").unwrap();
+        fs::set_permissions("destination", permissions).unwrap();
+        fs::remove_file("destination").unwrap();
+    }
+}
+
+mod full_path {
+    use std::fs;
+
+    pub fn run() {
+        fs::metadata("source").unwrap();
+        fs::copy("source", "destination").unwrap();
+    }
+}
+
+mod grouped {
+    use std::fs::{self, File};
+
+    pub fn run() {
+        let _ = File::open("source").unwrap();
+        fs::metadata("source").unwrap();
+        fs::copy("source", "destination").unwrap();
+    }
+}
+
+mod structs {
+    use std::path::{PathBuf, Path};
+
+    pub fn run() {
+        let _: PathBuf = "one".into();
+        let _: &Path = "two".as_ref();
+    }
+}
+
+fn main() {
+    let _ = (imported::run, full_path::run, grouped::run, structs::run);
+}

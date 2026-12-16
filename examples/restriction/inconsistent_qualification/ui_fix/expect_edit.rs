@@ -2,23 +2,22 @@
 // rustfix-only-machine-applicable
 
 mod shorten {
-    use std::env::var;
+    use std::env::VarError;
 
     pub fn check() {
         #[expect(inconsistent_qualification)]
-        let _ = std::env::var("PATH");
-        let _ = var("PATH");
+        let _ = std::env::VarError::NotPresent;
+        let _ = VarError::NotPresent;
     }
 }
 
 mod grouped {
-    use std::env::{var_os, vars_os};
+    use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 
     pub fn check() {
         #[expect(inconsistent_qualification)]
-        let _ = std::env::var("PATH");
-        let _ = var_os("PATH");
-        let _ = vars_os();
+        let _: &std::path::Path = "file".as_ref();
+        let _ = (MAIN_SEPARATOR, MAIN_SEPARATOR_STR);
     }
 }
 
