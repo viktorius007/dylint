@@ -620,11 +620,11 @@ fn git_library_build_units_follow_the_revision() {
 }
 
 #[test]
-fn git_library_ruling_old_cargo_builds_without_a_current_lockfile() {
+fn git_library_builds_with_older_cargo_and_no_current_lockfile() {
     for lock in [None, Some("version = 4\n")] {
         let fixture = tempdir().unwrap();
         let root = fixture.path();
-        let repo = ruling_library(root, "old_lint", "", "");
+        let repo = init_git_library(root, "old_lint", "", "");
         let library = repo.workdir().unwrap();
         write(
             library.join("rust-toolchain.toml"),
@@ -635,25 +635,25 @@ fn git_library_ruling_old_cargo_builds_without_a_current_lockfile() {
             write(library.join("Cargo.lock"), lock).unwrap();
         }
         let revision = commit_all(&repo);
-        ruling_consumer(root, library, &format!("rev = \"{revision}\""));
-        ruling_command(root).assert().success();
-        let checkout_lock = ruling_checkout(root).join("Cargo.lock");
+        write_git_library_consumer(root, library, &format!("rev = \"{revision}\""));
+        git_library_list_command(root).assert().success();
+        let checkout_lock = git_library_checkout(root).join("Cargo.lock");
         #[cfg(unix)]
         if lock.is_some() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&checkout_lock, std::fs::Permissions::from_mode(0o444))
                 .unwrap();
         }
-        assert_ruling_library_build(ruling_command(root));
+        assert_git_library_build(git_library_list_command(root));
         assert_eq!(read_to_string(checkout_lock).ok().as_deref(), lock);
     }
 }
 
 #[test]
-fn git_library_ruling_stable_lookup_accepts_a_nightly_manifest() {
+fn git_library_stable_lookup_accepts_a_nightly_manifest() {
     let fixture = tempdir().unwrap();
     let root = fixture.path();
-    let repo = ruling_library(root, "nightly_lint", "", "");
+    let repo = init_git_library(root, "nightly_lint", "", "");
     let library = repo.workdir().unwrap();
     let manifest = library.join("Cargo.toml");
     write(
@@ -670,9 +670,9 @@ fn git_library_ruling_stable_lookup_accepts_a_nightly_manifest() {
     )
     .unwrap();
     let revision = commit_all(&repo);
-    ruling_consumer(root, library, &format!("rev = \"{revision}\""));
+    write_git_library_consumer(root, library, &format!("rev = \"{revision}\""));
     for _ in 0..2 {
-        ruling_command(root)
+        git_library_list_command(root)
             .assert()
             .success()
             .stdout(predicate::str::contains("nightly_lint"));
@@ -680,16 +680,16 @@ fn git_library_ruling_stable_lookup_accepts_a_nightly_manifest() {
 }
 
 #[test]
-fn git_library_ruling_uses_the_configured_lockfile() {
-    ruling_check_dependency_selection(true);
+fn git_library_uses_the_configured_lockfile() {
+    assert_git_dependency_selection(true);
 }
 
 #[test]
-fn git_library_ruling_keeps_the_resolved_git_dependency() {
-    ruling_check_dependency_selection(false);
+fn git_library_keeps_the_resolved_git_dependency() {
+    assert_git_dependency_selection(false);
 }
 
-fn ruling_check_dependency_selection(configured_lockfile: bool) {
+fn assert_git_dependency_selection(configured_lockfile: bool) {
     let fixture = tempdir().unwrap();
     let root = fixture.path();
     let dependency = git2::Repository::init(root.join("dependency")).unwrap();
@@ -703,7 +703,7 @@ fn ruling_check_dependency_selection(configured_lockfile: bool) {
     write(dep.join("src/lib.rs"), "pub fn first() {}").unwrap();
     let first = commit_all(&dependency);
     let url = url::Url::from_directory_path(dep).unwrap();
-    let repo = ruling_library(
+    let repo = init_git_library(
         root,
         "pinned_lint",
         &format!("[dependencies]\ndep = {{ git = {:?} }}", url.as_str()),
@@ -730,29 +730,29 @@ fn ruling_check_dependency_selection(configured_lockfile: bool) {
         assert!(read_to_string(&lock).unwrap().contains(&first.to_string()));
     }
     let revision = commit_all(&repo);
-    ruling_consumer(root, library, &format!("rev = \"{revision}\""));
+    write_git_library_consumer(root, library, &format!("rev = \"{revision}\""));
     if !configured_lockfile {
-        assert_ruling_library_build(ruling_command(root));
+        assert_git_library_build(git_library_list_command(root));
     }
     write(dep.join("src/lib.rs"), "pub fn second() {}").unwrap();
     commit_all(&dependency);
-    assert_ruling_library_build(ruling_command(root));
-    assert!(!ruling_checkout(root).join("Cargo.lock").exists());
+    assert_git_library_build(git_library_list_command(root));
+    assert!(!git_library_checkout(root).join("Cargo.lock").exists());
 }
 
 #[test]
-fn git_library_ruling_ignores_a_lookalike_checkout() {
+fn git_library_ignores_a_lookalike_checkout() {
     let fixture = tempdir().unwrap();
     let root = fixture.path();
-    let repo = ruling_library(root, "actual_lint", "", "");
+    let repo = init_git_library(root, "actual_lint", "", "");
     let revision = commit_all(&repo);
-    ruling_consumer(
+    write_git_library_consumer(
         root,
         repo.workdir().unwrap(),
         &format!("rev = \"{revision}\""),
     );
-    ruling_command(root).assert().success();
-    let checkout = ruling_checkout(root);
+    git_library_list_command(root).assert().success();
+    let checkout = git_library_checkout(root);
     let lookalike = checkout.with_file_name(&revision.to_string()[..3]);
     let moved = root.join("original-checkout");
     std::fs::rename(&checkout, &moved).unwrap();
@@ -767,19 +767,19 @@ fn git_library_ruling_ignores_a_lookalike_checkout() {
             .replace("actual_lint", "stale_lint"),
     )
     .unwrap();
-    ruling_command(root).assert().success().stdout(
+    git_library_list_command(root).assert().success().stdout(
         predicate::str::contains("actual_lint").and(predicate::str::contains("stale_lint").not()),
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn git_library_ruling_uses_the_checkout_selected_before_a_ref_moves() {
+fn git_library_uses_the_checkout_selected_before_a_ref_moves() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = tempdir().unwrap();
     let root = fixture.path();
-    let repo = ruling_library(root, "tag_lint", "", "");
+    let repo = init_git_library(root, "tag_lint", "", "");
     let library = repo.workdir().unwrap();
     let first = commit_all(&repo);
     repo.tag_lightweight("selected", &repo.find_object(first, None).unwrap(), false)
@@ -796,19 +796,19 @@ fn git_library_ruling_uses_the_checkout_selected_before_a_ref_moves() {
     repo.branch("tags/selected", &repo.find_commit(second).unwrap(), false)
         .unwrap();
 
-    ruling_consumer(root, library, "branch = \"tags/selected\"");
-    ruling_command(root)
+    write_git_library_consumer(root, library, "branch = \"tags/selected\"");
+    git_library_list_command(root)
         .assert()
         .success()
         .stdout(predicate::str::contains("branch_lint"));
-    let db = ruling_checkout(root)
+    let db = git_library_checkout(root)
         .parent()
         .unwrap()
         .file_name()
         .unwrap()
         .to_owned();
     let database = root.join("cargo-home/git/db").join(db);
-    ruling_consumer(root, library, "tag = \"selected\"");
+    write_git_library_consumer(root, library, "tag = \"selected\"");
 
     // Move the ref after Cargo has selected a checkout and before Dylint sees the result.
     let shims = root.join("shims");
@@ -831,7 +831,7 @@ fn git_library_ruling_uses_the_checkout_selected_before_a_ref_moves() {
     let paths =
         std::env::join_paths(std::iter::once(shims.clone()).chain(std::env::split_paths(&path)))
             .unwrap();
-    ruling_command(root)
+    git_library_list_command(root)
         .env("PATH", paths)
         .env("RULING_PATH", path)
         .env("RULING_PROBE", shims.join("probe"))
@@ -851,7 +851,7 @@ fn git_library_ruling_uses_the_checkout_selected_before_a_ref_moves() {
     );
 }
 
-fn ruling_library(root: &Path, name: &str, extra: &str, source: &str) -> git2::Repository {
+fn init_git_library(root: &Path, name: &str, extra: &str, source: &str) -> git2::Repository {
     let repo = git2::Repository::init(root.join("lint")).unwrap();
     let library = repo.workdir().unwrap();
     create_dir_all(library.join("src")).unwrap();
@@ -864,7 +864,7 @@ fn ruling_library(root: &Path, name: &str, extra: &str, source: &str) -> git2::R
     repo
 }
 
-fn ruling_consumer(root: &Path, library: &Path, selector: &str) {
+fn write_git_library_consumer(root: &Path, library: &Path, selector: &str) {
     let consumer = root.join("consumer");
     create_dir_all(consumer.join("src")).unwrap();
     write(consumer.join("src/lib.rs"), "").unwrap();
@@ -879,7 +879,7 @@ fn ruling_consumer(root: &Path, library: &Path, selector: &str) {
     .unwrap();
 }
 
-fn ruling_checkout(root: &Path) -> PathBuf {
+fn git_library_checkout(root: &Path) -> PathBuf {
     let home = root.join("cargo-home/git/checkouts");
     for repository in std::fs::read_dir(home).unwrap() {
         let repository = repository.unwrap();
@@ -899,7 +899,7 @@ fn ruling_checkout(root: &Path) -> PathBuf {
     panic!("Could not find cached lint checkout");
 }
 
-fn ruling_command(root: &Path) -> assert_cmd::Command {
+fn git_library_list_command(root: &Path) -> assert_cmd::Command {
     let mut command = cargo_bin_cmd!("cargo-dylint");
     command
         .current_dir(root.join("consumer"))
@@ -912,7 +912,7 @@ fn ruling_command(root: &Path) -> assert_cmd::Command {
     command
 }
 
-fn assert_ruling_library_build(mut command: assert_cmd::Command) {
+fn assert_git_library_build(mut command: assert_cmd::Command) {
     command
         .args(["--all", "--lib-path", "missing-test-library"])
         .assert()
