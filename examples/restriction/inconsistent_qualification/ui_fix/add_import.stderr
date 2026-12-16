@@ -1,0 +1,114 @@
+error: inconsistent qualification
+  --> $DIR/add_import.rs:37:31
+   |
+LL |         let _: Result<String, std::env::VarError> = env::var("PATH");
+   |                               ^^^^^^^^ help: use the name in scope: `env`
+   |
+note: `std::env` was imported here
+  --> $DIR/add_import.rs:34:5
+   |
+LL |     use std::env;
+   |     ^^^^^^^^^^^^^
+   = note: requested on the command line with `-D inconsistent-qualification`
+
+error: inconsistent qualification
+  --> $DIR/add_import.rs:8:31
+   |
+LL |         let _: Result<String, std::env::VarError> = var("PATH");
+   |                               ^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::env` were imported here
+  --> $DIR/add_import.rs:5:20
+   |
+LL |     use std::env::{var, var_os};
+   |                    ^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::env::{VarError, var, var_os};
+LL |
+LL |     pub fn check() {
+LL ~         let _: Result<String, VarError> = var("PATH");
+   |
+
+error: inconsistent qualification
+  --> $DIR/add_import.rs:17:17
+   |
+LL |         let _: &std::path::Path = "one".as_ref();
+   |                 ^^^^^^^^^^^^^^^
+   |
+note: items from `std::path` were imported here
+  --> $DIR/add_import.rs:14:21
+   |
+LL |     use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+   |                     ^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::path::{Path, MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+LL |
+LL |     pub fn check() {
+LL ~         let _: &Path = "one".as_ref();
+LL ~         let _: &Path = "two".as_ref();
+   |
+
+error: inconsistent qualification
+  --> $DIR/add_import.rs:18:17
+   |
+LL |         let _: &std::path::Path = "two".as_ref();
+   |                 ^^^^^^^^^^^^^^^
+   |
+note: items from `std::path` were imported here
+  --> $DIR/add_import.rs:14:21
+   |
+LL |     use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+   |                     ^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::path::{Path, MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
+LL |
+LL |     pub fn check() {
+LL ~         let _: &Path = "one".as_ref();
+LL ~         let _: &Path = "two".as_ref();
+   |
+
+error: inconsistent qualification
+  --> $DIR/add_import.rs:27:17
+   |
+LL |         let _: &std::path::Path = "one".as_ref();
+   |                 ^^^^^^^^^^^^^^^
+   |
+note: items from `std::path` were imported here
+  --> $DIR/add_import.rs:24:5
+   |
+LL |     use std::path::MAIN_SEPARATOR;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+LL |
+LL |     pub fn check() {
+LL ~         let _: &Path = "one".as_ref();
+LL ~         let _: PathBuf = "two".into();
+   |
+
+error: inconsistent qualification
+  --> $DIR/add_import.rs:28:16
+   |
+LL |         let _: std::path::PathBuf = "two".into();
+   |                ^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::path` were imported here
+  --> $DIR/add_import.rs:24:5
+   |
+LL |     use std::path::MAIN_SEPARATOR;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+LL |
+LL |     pub fn check() {
+LL ~         let _: &Path = "one".as_ref();
+LL ~         let _: PathBuf = "two".into();
+   |
+
+error: aborting due to 6 previous errors
+

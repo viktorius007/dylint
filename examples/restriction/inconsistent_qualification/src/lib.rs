@@ -6,20 +6,28 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
 
-use clippy_utils::{diagnostics::span_lint_and_then, in_automatically_derived};
+use clippy_utils::{
+    diagnostics::{span_lint_and_then, span_lint_hir_and_then},
+    in_automatically_derived,
+};
 use rustc_errors::Applicability;
 use rustc_hir::{
     Block, ExprKind, HirId, Item, ItemKind, Node, OwnerNode, Pat, PatKind, Path, PathSegment,
     StmtKind, UseKind, UsePath, UseTree,
     def::{DefKind, Namespace, Res},
-    def_id::{CRATE_DEF_ID, DefId},
+    def_id::{CRATE_DEF_ID, DefId, LocalModId},
     intravisit::{Visitor, walk_item},
 };
 use rustc_lint::{LateContext, LateLintPass, LintContext, builtin::UNUSED_IMPORTS};
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{Ident, Span, Symbol, symbol::kw};
+use rustc_span::{
+    Ident, Span, Symbol,
+    hygiene::{AstPass, ExpnKind},
+    symbol::kw,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-dylint_linting::declare_late_lint! {
+dylint_linting::impl_late_lint! {
     /// ### What it does
     ///
     /// Checks that a module's items are either imported or qualified with the module's path, but
@@ -64,11 +72,24 @@ dylint_linting::declare_late_lint! {
     /// ```
     pub INCONSISTENT_QUALIFICATION,
     Warn,
-    "inconsistent qualification of module items"
+    "inconsistent qualification of module items",
+    InconsistentQualification::default()
+}
+
+#[derive(Default)]
+struct InconsistentQualification {
+    pending: Vec<(HirId, LocalModId, Span, Span, String, Span, Span, Ident)>,
+    used_names: HashSet<(LocalModId, Symbol)>,
+    globbed_modules: HashSet<DefId>,
+    prelude_names: HashSet<Symbol>,
 }
 
 impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
     fn check_path(&mut self, cx: &LateContext<'tcx>, path: &Path<'tcx>, hir_id: HirId) {
+        if let Some(first) = path.segments.first() {
+            self.used_names
+                .insert((cx.tcx.parent_module(hir_id), first.ident.name));
+        }
         // smoelius: On the Dylint source code itself, simply checking
         // `path.span.in_derive_expansion()` isn't sufficient to prevent false positives.
         // A derive can give a path it writes the span of the attribute that asked for it
@@ -86,8 +107,26 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                     ..
                 }) | Node::NestedUseTree(_)
             )
-            && let Some((span, note_span, note)) = find_qualification(cx, path, hir_id)
+            && let Some((span, note_span, note, import)) = find_qualification(cx, path, hir_id)
         {
+            let shortening = shorten_path(cx, path, hir_id, span);
+            if shortening.is_none()
+                && let Some((import_span, source_module)) = import
+                && let Some((path_span, name)) =
+                    additional_import(cx, path, hir_id, span, import_span, source_module)
+            {
+                self.pending.push((
+                    cx.last_node_with_lint_attrs,
+                    cx.tcx.parent_module(hir_id),
+                    span,
+                    note_span,
+                    note,
+                    import_span,
+                    path_span,
+                    name,
+                ));
+                return;
+            }
             span_lint_and_then(
                 cx,
                 INCONSISTENT_QUALIFICATION,
@@ -95,7 +134,7 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 "inconsistent qualification",
                 |diag| {
                     diag.span_note(note_span, note);
-                    if let Some((edit_span, replacement)) = shorten_path(cx, path, hir_id, span) {
+                    if let Some((edit_span, replacement)) = shortening {
                         diag.span_suggestion(
                             edit_span,
                             "use the name in scope",
@@ -107,13 +146,135 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
             );
         }
     }
+
+    fn check_pat(&mut self, cx: &LateContext<'tcx>, pat: &'tcx Pat<'tcx>) {
+        if let PatKind::Binding(_, _, ident, _) = pat.kind {
+            self.used_names
+                .insert((cx.tcx.parent_module(pat.hir_id), ident.name));
+        }
+    }
+
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx Item<'tcx>) {
+        if let ItemKind::Use(tree) = &item.kind {
+            let module = cx.tcx.parent_module(item.hir_id());
+            if matches!(
+                item.span.ctxt().outer_expn_data().kind,
+                ExpnKind::AstPass(AstPass::StdImports)
+            ) {
+                self.prelude_names.extend(
+                    use_bindings(cx.tcx, tree, module.to_def_id())
+                        .into_iter()
+                        .map(|(ident, ..)| ident.name),
+                );
+            }
+            collect_use_names(
+                tree,
+                module,
+                &mut self.used_names,
+                &mut self.globbed_modules,
+            );
+        }
+    }
+
+    fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut destinations = HashMap::new();
+        let mut ambiguous = HashSet::new();
+        for &(_, module, _, _, _, import_span, _, name) in &self.pending {
+            let key = (module, name.name);
+            if destinations
+                .insert(key, import_span)
+                .is_some_and(|previous| previous != import_span)
+            {
+                ambiguous.insert(key);
+            }
+        }
+
+        // All findings for a use tree share the complete suggestion. Applying any one
+        // of them imports each name once and uses every name it introduces.
+        self.pending
+            .sort_by_key(|finding| (finding.5.lo(), finding.5.hi()));
+        for group in self.pending.chunk_by(|left, right| left.5 == right.5) {
+            let can_fix = |finding: &(HirId, LocalModId, Span, Span, String, Span, Span, Ident)| {
+                let (hir_id, module, _, _, _, _, _, name) = *finding;
+                let key = (module, name.name);
+                let level = cx
+                    .tcx
+                    .lint_level_spec_at_node(INCONSISTENT_QUALIFICATION, hir_id);
+                !level.is_allow()
+                    && !level.is_expect()
+                    && !self.used_names.contains(&key)
+                    && !self.globbed_modules.contains(&key.0.to_def_id())
+                    && !self.prelude_names.contains(&name.name)
+                    && !ambiguous.contains(&key)
+            };
+            let edits = import_edits(
+                cx,
+                group[0].5,
+                group
+                    .iter()
+                    .filter(|finding| can_fix(finding))
+                    .map(|finding| (finding.6, finding.7))
+                    .collect(),
+            );
+            for finding in group {
+                let (hir_id, _, span, note_span, note, ..) = finding;
+                span_lint_hir_and_then(
+                    cx,
+                    INCONSISTENT_QUALIFICATION,
+                    *hir_id,
+                    *span,
+                    "inconsistent qualification",
+                    |diag| {
+                        diag.span_note(*note_span, note.clone());
+                        if can_fix(finding)
+                            && let Some(edits) = &edits
+                        {
+                            diag.multipart_suggestion(
+                                "import the name and shorten the qualified path",
+                                edits.clone(),
+                                Applicability::MachineApplicable,
+                            );
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn collect_use_names(
+    tree: &UseTree<'_>,
+    module: LocalModId,
+    names: &mut HashSet<(LocalModId, Symbol)>,
+    globs: &mut HashSet<DefId>,
+) {
+    if let UseKind::Glob = tree.kind {
+        globs.extend(
+            tree.prefix
+                .res
+                .iter()
+                .flatten()
+                .filter_map(|res| res.opt_def_id()),
+        );
+    }
+    if let Some(first) = tree.prefix.segments.first() {
+        names.insert((module, first.ident.name));
+    }
+    if let UseKind::Nested { items } = tree.kind {
+        for (child, ..) in items {
+            collect_use_names(child, module, names, globs);
+        }
+    }
 }
 
 fn find_qualification(
     cx: &LateContext<'_>,
     path: &Path<'_>,
     hir_id: HirId,
-) -> Option<(Span, Span, String)> {
+) -> Option<(Span, Span, String, Option<(Span, DefId)>)> {
     // Check only modules present in the path, not all ancestors of the resolved item.
     for mod_def_id in path
         .segments
@@ -131,6 +292,7 @@ fn find_qualification(
                 enclosing_scope_hir_id,
                 path,
                 syms_mod: &syms_mod,
+                source_module: mod_def_id,
                 diagnostic: None,
             };
             if let Some(enclosing_scope_hir_id) = enclosing_scope_hir_id {
@@ -161,48 +323,10 @@ fn shorten_path(
 ) -> Option<(Span, String)> {
     let tcx = cx.tcx;
     let module = tcx.parent_module(hir_id);
-    let scopes: Vec<_> = tcx
-        .hir_parent_iter(hir_id)
-        .map(|(_, node)| node)
-        .take_while(|node| {
-            !matches!(
-                node,
-                Node::Item(Item {
-                    kind: ItemKind::Mod(..),
-                    ..
-                })
-            )
-        })
-        .collect();
+    let scopes = path_scopes(tcx, hir_id);
     let first = path.segments.first()?;
     let module_children = tcx.module_children_local(module.to_local_def_id());
-    // Removing a qualifier can remove the last use of its import, causing a
-    // compilation error when unused imports are denied.
-    if module_children.iter().any(|child| {
-        child.ident.name == first.ident.name
-            && child.reexport_chain.iter().any(|reexport| {
-                reexport.id().is_some_and(|id| {
-                    let span = tcx.def_span(id);
-                    !span.is_dummy() && !span.from_expansion()
-                })
-            })
-    }) || scopes.iter().any(|node| {
-        let Node::Block(block) = node else {
-            return false;
-        };
-        block.stmts.iter().any(|stmt| {
-            let StmtKind::Item(id) = stmt.kind else {
-                return false;
-            };
-            match &tcx.hir_item(id).kind {
-                ItemKind::Use(tree) => use_bindings(tcx, tree, module.to_def_id())
-                    .iter()
-                    .any(|(name, ..)| name.name == first.ident.name),
-                ItemKind::ExternCrate(_, name) => name.name == first.ident.name,
-                _ => false,
-            }
-        })
-    }) {
+    if qualifier_is_imported(tcx, module, &scopes, first.ident.name) {
         return None;
     }
     let end = path
@@ -250,6 +374,224 @@ fn shorten_path(
         }
     }
     None
+}
+
+fn path_scopes(tcx: TyCtxt<'_>, hir_id: HirId) -> Vec<Node<'_>> {
+    tcx.hir_parent_iter(hir_id)
+        .map(|(_, node)| node)
+        .take_while(|node| {
+            !matches!(
+                node,
+                Node::Item(Item {
+                    kind: ItemKind::Mod(..),
+                    ..
+                })
+            )
+        })
+        .collect()
+}
+
+fn qualifier_is_imported(
+    tcx: TyCtxt<'_>,
+    module: LocalModId,
+    scopes: &[Node<'_>],
+    first: Symbol,
+) -> bool {
+    // Removing a qualifier can remove the last use of its import, causing a
+    // compilation error when unused imports are denied.
+    tcx.module_children_local(module.to_local_def_id())
+        .iter()
+        .any(|child| {
+            child.ident.name == first
+                && child.reexport_chain.iter().any(|reexport| {
+                    reexport.id().is_some_and(|id| {
+                        let span = tcx.def_span(id);
+                        !span.is_dummy() && !span.from_expansion()
+                    })
+                })
+        })
+        || scopes.iter().any(|node| {
+            let Node::Block(block) = node else {
+                return false;
+            };
+            block.stmts.iter().any(|stmt| {
+                let StmtKind::Item(id) = stmt.kind else {
+                    return false;
+                };
+                match &tcx.hir_item(id).kind {
+                    ItemKind::Use(tree) => use_bindings(tcx, tree, module.to_def_id())
+                        .iter()
+                        .any(|(name, ..)| name.name == first),
+                    ItemKind::ExternCrate(_, name) => name.name == first,
+                    _ => false,
+                }
+            })
+        })
+}
+
+fn additional_import(
+    cx: &LateContext<'_>,
+    path: &Path<'_>,
+    hir_id: HirId,
+    report_span: Span,
+    import_span: Span,
+    source_module: DefId,
+) -> Option<(Span, Ident)> {
+    let tcx = cx.tcx;
+    let module = tcx.parent_module(hir_id);
+    let first = path.segments.first()?;
+    let index = path
+        .segments
+        .iter()
+        .position(|segment| segment.res.mod_def_id() == Some(source_module))?
+        + 1;
+    let segment = path.segments.get(index)?;
+    let ident = segment.ident;
+    let edit_span = first.ident.span.with_hi(ident.span.hi());
+    let scopes = path_scopes(tcx, hir_id);
+    if !(report_span.contains(edit_span) || edit_span.contains(report_span))
+        || edit_span.ctxt() != import_span.ctxt()
+        || path.segments[..index]
+            .iter()
+            .any(|segment| segment.args.is_some())
+        || qualifier_is_imported(tcx, module, &scopes, first.ident.name)
+        || !importable_name(tcx, module, source_module, segment)
+        || scopes
+            .iter()
+            .any(|&node| scope_has_name(tcx, node, module.to_def_id(), ident))
+        || cx.sess().source_map().span_to_snippet(edit_span).is_err()
+        || cx
+            .sess()
+            .source_map()
+            .lookup_source_file(edit_span.lo())
+            .start_pos
+            != cx
+                .sess()
+                .source_map()
+                .lookup_source_file(import_span.lo())
+                .start_pos
+    {
+        return None;
+    }
+    let shortened = Path {
+        segments: &path.segments[index..],
+        ..*path
+    };
+    find_qualification(cx, &shortened, hir_id)
+        .is_none()
+        .then_some((edit_span, ident))
+}
+
+fn importable_name(
+    tcx: TyCtxt<'_>,
+    module: LocalModId,
+    source_module: DefId,
+    segment: &PathSegment<'_>,
+) -> bool {
+    let name = segment.ident.name;
+    let children = source_module.as_local().map_or_else(
+        || tcx.module_children(source_module),
+        |module| tcx.module_children_local(module),
+    );
+    let mut matches = children.iter().filter(|child| child.ident.name == name);
+    matches.next().is_some_and(|child| {
+        child.res.map_id(|never| match never {}) == segment.res
+            && matches!(
+                child.res,
+                Res::Def(
+                    DefKind::Struct
+                        | DefKind::Enum
+                        | DefKind::TyAlias
+                        | DefKind::Union
+                        | DefKind::Fn
+                        | DefKind::Const
+                        | DefKind::Static { .. }
+                        | DefKind::Mod,
+                    _
+                )
+            )
+            && child.vis.is_accessible_from(module.to_def_id(), tcx)
+            && child
+                .res
+                .opt_def_id()
+                .is_some_and(|id| tcx.lookup_deprecation(id).is_none())
+    }) && matches.next().is_none()
+        && !tcx
+            .module_children_local(module.to_local_def_id())
+            .iter()
+            .any(|child| child.ident.name == name)
+        && !tcx
+            .resolutions(())
+            .stripped_cfg_items
+            .iter()
+            .any(|item| item.parent_scope == module.to_def_id() && item.ident.name == name)
+        && !tcx
+            .resolutions(())
+            .ambig_module_children
+            .get(&module.to_local_def_id())
+            .is_some_and(|children| {
+                children
+                    .iter()
+                    .any(|child| child.main.ident.name == name || child.second.ident.name == name)
+            })
+}
+
+fn scope_has_name(tcx: TyCtxt<'_>, node: Node<'_>, module: DefId, ident: Ident) -> bool {
+    node.generics().is_some_and(|generics| {
+        generics
+            .params
+            .iter()
+            .any(|param| param.name.ident().name == ident.name)
+    }) || scope_has_local(tcx, node, ident)
+        || matches!(node, Node::Block(block) if block_bindings(tcx, block, module)
+            .iter().any(|(name, ..)| name.name == ident.name))
+}
+
+fn single_import_span(tree: &UseTree<'_>, source_module: DefId) -> Option<Span> {
+    let UseKind::Single(binding) = tree.kind else {
+        return None;
+    };
+    let [.., qualifier, leaf] = tree.prefix.segments else {
+        return None;
+    };
+    if qualifier.res.mod_def_id() != Some(source_module) {
+        return None;
+    }
+    Some(
+        leaf.ident
+            .span
+            .with_hi(binding.span.hi().max(leaf.ident.span.hi())),
+    )
+}
+
+fn import_edits(
+    cx: &LateContext<'_>,
+    import_span: Span,
+    paths: Vec<(Span, Ident)>,
+) -> Option<Vec<(Span, String)>> {
+    let mut names = BTreeSet::new();
+    let mut edits: Vec<_> = paths
+        .into_iter()
+        .map(|(span, name)| {
+            let name = name.to_string();
+            names.insert(name.clone());
+            (span, name)
+        })
+        .collect();
+    if edits.is_empty() {
+        return None;
+    }
+    let names = names.into_iter().collect::<Vec<_>>().join(", ");
+    let import = if import_span.is_empty() {
+        format!("{names}, ")
+    } else {
+        let original = cx.sess().source_map().span_to_snippet(import_span).ok()?;
+        format!("{{{original}, {names}}}")
+    };
+    edits.push((import_span, import));
+    edits.sort_by_key(|(span, _)| (span.lo(), span.hi()));
+    edits.dedup();
+    Some(edits)
 }
 
 fn block_bindings(tcx: TyCtxt<'_>, block: &Block<'_>, module: DefId) -> Vec<(Ident, Res, bool)> {
@@ -437,7 +779,8 @@ struct UseVisitor<'cx, 'tcx, 'syms> {
     enclosing_scope_hir_id: Option<HirId>,
     path: &'cx Path<'cx>,
     syms_mod: &'syms [Symbol],
-    diagnostic: Option<(Span, Span, String)>,
+    source_module: DefId,
+    diagnostic: Option<(Span, Span, String, Option<(Span, DefId)>)>,
 }
 
 enum PathMatch<'hir> {
@@ -460,7 +803,7 @@ impl<'tcx> Visitor<'tcx> for UseVisitor<'_, 'tcx, '_> {
         if !item.span.from_expansion()
             && self.cx.tcx.hir_get_enclosing_scope(item.hir_id()) == self.enclosing_scope_hir_id
             && let ItemKind::Use(use_tree) = &item.kind
-            && let Some((path_match, leaf_span)) = self.match_use_tree(&[], use_tree)
+            && let Some((path_match, leaf_span, group_span)) = self.match_use_tree(&[], use_tree)
         {
             let (span, msg) = match path_match {
                 PathMatch::Prefix(matched_prefix) => {
@@ -487,7 +830,19 @@ impl<'tcx> Visitor<'tcx> for UseVisitor<'_, 'tcx, '_> {
             } else {
                 item.span
             };
-            self.diagnostic = Some((span, note_span, msg));
+            let import =
+                if item.vis_span.is_empty() && self.cx.tcx.hir_attrs(item.hir_id()).is_empty() {
+                    group_span
+                        .or_else(|| {
+                            matches!(path_match, PathMatch::Mod)
+                                .then(|| single_import_span(use_tree, self.source_module))
+                                .flatten()
+                        })
+                        .map(|span| (span, self.source_module))
+                } else {
+                    None
+                };
+            self.diagnostic = Some((span, note_span, msg, import));
         }
         walk_item(self, item);
     }
@@ -514,7 +869,7 @@ impl<'tcx> UseVisitor<'_, 'tcx, '_> {
         &'a self,
         prefix_syms: &[Symbol],
         use_tree: &'a UseTree<'tcx>,
-    ) -> Option<(PathMatch<'a>, Span)> {
+    ) -> Option<(PathMatch<'a>, Span, Option<Span>)> {
         let mut use_syms = prefix_syms.to_vec();
 
         use_syms.extend(
@@ -526,9 +881,18 @@ impl<'tcx> UseVisitor<'_, 'tcx, '_> {
         );
 
         if let UseKind::Nested { items } = use_tree.kind {
-            return items
-                .iter()
-                .find_map(|(nested_use_tree, ..)| self.match_use_tree(&use_syms, nested_use_tree));
+            return items.iter().find_map(|(nested_use_tree, ..)| {
+                let (path_match, leaf_span, group_span) =
+                    self.match_use_tree(&use_syms, nested_use_tree)?;
+                let group_span = group_span.or_else(|| {
+                    (matches!(nested_use_tree.kind, UseKind::Single(_))
+                        && use_tree.prefix.segments.last().is_some_and(|segment| {
+                            segment.res.mod_def_id() == Some(self.source_module)
+                        }))
+                    .then(|| nested_use_tree.prefix.span.shrink_to_lo())
+                });
+                Some((path_match, leaf_span, group_span))
+            });
         }
 
         // Ignore underscore imports, including those within a nested use tree.
@@ -583,7 +947,7 @@ impl<'tcx> UseVisitor<'_, 'tcx, '_> {
         if use_path_is_trait && !matches!(path_match, PathMatch::Prefix(_)) {
             return None;
         }
-        Some((path_match, use_path.span))
+        Some((path_match, use_path.span, None))
     }
 }
 

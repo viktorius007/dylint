@@ -12,14 +12,19 @@ Mixing the two styles can lead to confusing code.
 ### Automatic fixes
 
 When an in-scope name resolves to the same definition, the lint can suggest
-shortening the path. Use `cargo dylint --fix --lib inconsistent_qualification`
-to apply machine-applicable suggestions.
+shortening the path. For a supported item with a free name, it can extend a
+private `use` declaration and shorten the paths together. Findings that share
+the same import carry the same complete edit.
 
-A finding has no automatic fix if shortening the path requires an additional
-import, resolves to a different or ambiguous name, can leave an imported
-qualifier unused, can leave an unused-import expectation unfulfilled, or still
-leaves inconsistent qualification. Re-exports may affect which paths the lint
-reports.
+Use `cargo dylint --fix --lib inconsistent_qualification` to apply
+machine-applicable suggestions.
+
+The lint leaves the diagnostic without a fix when it cannot establish that the
+shorter paths resolve to the same definitions, that the edit preserves existing
+uses and lint expectations, and that it resolves the inconsistent qualification.
+In particular, the lint only adds imports for structs, enums, unions, type
+aliases, functions, constants, statics and modules with a single namespace binding. Glob imports, attributes
+and re-exports can affect whether the lint can extend an import.
 
 ### Example
 

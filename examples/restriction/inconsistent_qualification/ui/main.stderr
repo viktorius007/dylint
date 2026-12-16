@@ -1,29 +1,4 @@
 warning: inconsistent qualification
-  --> $DIR/main.rs:6:20
-   |
-LL |     assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
-   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-note: items from `std::env` were imported here
-  --> $DIR/main.rs:3:1
-   |
-LL | use std::env::var;
-   | ^^^^^^^^^^^^^^^^^^
-   = note: `#[warn(inconsistent_qualification)]` on by default
-
-warning: inconsistent qualification
-  --> $DIR/main.rs:13:24
-   |
-LL |         assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
-   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-note: items from `std::env` were imported here
-  --> $DIR/main.rs:10:5
-   |
-LL |     use std::env::var;
-   |     ^^^^^^^^^^^^^^^^^^
-
-warning: inconsistent qualification
   --> $DIR/main.rs:21:24
    |
 LL |         assert_eq!(Err(env::VarError::NotPresent), var("LD_PRELOAD"));
@@ -34,6 +9,7 @@ note: items from `std::env` were imported here
    |
 LL |     use std::env::{self, var};
    |                          ^^^
+   = note: `#[warn(inconsistent_qualification)]` on by default
 
 warning: inconsistent qualification
   --> $DIR/main.rs:29:24
@@ -48,18 +24,6 @@ note: items from `std::env` were imported here
    |
 LL |     use std::env::*;
    |     ^^^^^^^^^^^^^^^^
-
-warning: inconsistent qualification
-  --> $DIR/main.rs:39:24
-   |
-LL |         assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
-   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-note: items from `std::env` were imported here
-  --> $DIR/main.rs:37:9
-   |
-LL |         use std::env::var_os;
-   |         ^^^^^^^^^^^^^^^^^^^^^
 
 warning: inconsistent qualification
   --> $DIR/main.rs:77:9
@@ -98,6 +62,62 @@ LL |     use bar::baz;
    |     ^^^^^^^^^^^^^
 
 warning: inconsistent qualification
+  --> $DIR/main.rs:6:20
+   |
+LL |     assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::env` were imported here
+  --> $DIR/main.rs:3:1
+   |
+LL | use std::env::var;
+   | ^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~ use std::env::{var, VarError};
+LL |
+LL | fn main() {
+LL ~     assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
+   |
+
+warning: inconsistent qualification
+  --> $DIR/main.rs:13:24
+   |
+LL |         assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::env` were imported here
+  --> $DIR/main.rs:10:5
+   |
+LL |     use std::env::var;
+   |     ^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::env::{var, VarError};
+LL |
+LL |     fn foo() {
+LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
+   |
+
+warning: inconsistent qualification
+  --> $DIR/main.rs:39:24
+   |
+LL |         assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::env` were imported here
+  --> $DIR/main.rs:37:9
+   |
+LL |         use std::env::var_os;
+   |         ^^^^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~         use std::env::{var_os, VarError};
+LL |
+LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
+   |
+
+warning: inconsistent qualification
   --> $DIR/main.rs:147:17
    |
 LL |         let _ = std::env::consts::EXE_SUFFIX;
@@ -108,6 +128,14 @@ note: items from `std::env` were imported here
    |
 LL |     use std::env::split_paths;
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::env::{split_paths, consts};
+LL |
+LL |     fn foo() {
+LL |         let _ = split_paths("");
+LL ~         let _ = consts::EXE_SUFFIX;
+   |
 
 warning: inconsistent qualification
   --> $DIR/main.rs:157:17
@@ -120,6 +148,14 @@ note: items from `std::env` were imported here
    |
 LL |     use std::env::{split_paths, var};
    |                    ^^^^^^^^^^^
+help: import the name and shorten the qualified path
+   |
+LL ~     use std::env::{consts, split_paths, var};
+LL |
+...
+LL |         let _ = var("PATH");
+LL ~         let _ = consts::EXE_SUFFIX;
+   |
 
 warning: inconsistent qualification
   --> $DIR/main.rs:178:24
@@ -132,6 +168,14 @@ note: items from `std::env` were imported here
    |
 LL |         env::{var, var_os},
    |               ^^^
+help: import the name and shorten the qualified path
+   |
+LL ~         env::{VarError, var, var_os},
+LL |         io::sink,
+...
+LL |     fn foo() {
+LL ~         assert_eq!(Err(VarError::NotPresent), var("LD_PRELOAD"));
+   |
 
 warning: 11 warnings emitted
 
