@@ -6,6 +6,8 @@ It enforces a relative order among module-level functions and associated functio
 methods in `impl` blocks. Callers must precede their module-local callees. Functions called
 by the same caller should appear in call order. A constraint is rejected if it would create
 a cycle among functions or movable units, where each `impl` block moves as one unit.
+Functions that reach each other through calls can appear in any relative order. Calls
+through other modules count toward that group.
 
 ### Why is this bad?
 

@@ -6,9 +6,13 @@ extern crate rustc_middle;
 extern crate rustc_span;
 
 use clippy_utils::{diagnostics::span_lint_and_then, is_test_function};
-use daggy::{Dag, NodeIndex};
+use daggy::{
+    Dag, NodeIndex,
+    petgraph::{algo::kosaraju_scc, graph::DiGraph},
+};
 use rustc_hir::{
     BodyId, Expr, ExprKind, ImplItemKind, Item, ItemKind, Mod,
+    def::DefKind,
     def_id::{DefId, LocalDefId, LocalModId},
     intravisit::{self, Visitor},
 };
@@ -27,6 +31,8 @@ dylint_linting::impl_late_lint! {
     /// methods in `impl` blocks. Callers must precede their module-local callees. Functions called
     /// by the same caller should appear in call order. A constraint is rejected if it would create
     /// a cycle among functions or movable units, where each `impl` block moves as one unit.
+    /// Functions that reach each other through calls can appear in any relative order. Calls
+    /// through other modules count toward that group.
     ///
     /// ### Why is this bad?
     ///
@@ -84,6 +90,8 @@ struct Config {
 
 struct NonTopologicallySortedFunctions {
     config: Config,
+    calls: HashMap<LocalDefId, Vec<Callee>>,
+    recursive_groups: HashMap<LocalDefId, usize>,
 }
 
 struct Callee {
@@ -162,6 +170,19 @@ impl<'tcx> Visitor<'tcx> for Finder<'_, 'tcx> {
 }
 
 impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
+    fn check_crate(&mut self, cx: &LateContext<'tcx>) {
+        self.calls = cx
+            .tcx
+            .hir_body_owners()
+            .filter(|&id| matches!(cx.tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn))
+            .filter_map(|id| {
+                let body = cx.tcx.hir_maybe_body_owned_by(id)?;
+                Some((id, Self::collect_callees_in_body(cx, body.id())))
+            })
+            .collect();
+        self.recursive_groups = Self::find_recursive_groups(&self.calls);
+    }
+
     fn check_mod(
         &mut self,
         cx: &LateContext<'tcx>,
@@ -215,26 +236,18 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
 
         let mut constraints =
             ConstraintGraph::new(function_unit_map, self.config.impl_blocks_before_functions);
-        let mut calls = Vec::new();
-
-        for caller_id in def_order {
-            let caller_body = cx.tcx.hir_maybe_body_owned_by(caller_id);
-
-            if let Some(caller_body) = caller_body {
-                let caller_body_id = caller_body.id();
-                let callees: Vec<Callee> = Self::collect_callees_in_body(cx, caller_body_id);
-
-                Self::build_caller_callee_constraint(caller_id, &callees, &mut constraints);
-
-                calls.push((caller_id, callees));
-            }
+        let calls = def_order
+            .into_iter()
+            .filter_map(|id| self.calls.get(&id).map(|callees| (id, callees)));
+        for (caller_id, callees) in calls.clone() {
+            Self::build_caller_callee_constraint(caller_id, callees, &mut constraints);
         }
 
         for (caller_id, callees) in calls {
-            Self::build_call_order_constraints(caller_id, &callees, &mut constraints);
+            Self::build_call_order_constraints(caller_id, callees, &mut constraints);
         }
 
-        let violations = Self::find_violations(cx, &constraints, &functions, &unit_spans);
+        let violations = self.find_violations(cx, &constraints, &functions, &unit_spans);
 
         for violation in violations {
             Self::report_violation(cx, violation);
@@ -246,7 +259,34 @@ impl NonTopologicallySortedFunctions {
     fn new() -> Self {
         Self {
             config: dylint_linting::config_or_default(env!("CARGO_PKG_NAME")),
+            calls: HashMap::new(),
+            recursive_groups: HashMap::new(),
         }
+    }
+
+    fn find_recursive_groups(
+        calls: &HashMap<LocalDefId, Vec<Callee>>,
+    ) -> HashMap<LocalDefId, usize> {
+        let mut graph = DiGraph::new();
+        let indices: HashMap<_, _> = calls.keys().map(|&id| (id, graph.add_node(id))).collect();
+        for (caller, callees) in calls {
+            for callee in callees {
+                if let Some(&target) = indices.get(&callee.callee_local_def_id) {
+                    graph.add_edge(indices[caller], target, ());
+                }
+            }
+        }
+
+        let groups = kosaraju_scc(&graph);
+        groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, members)| members.len() > 1)
+            .flat_map(|(group, members)| {
+                let graph = &graph;
+                members.into_iter().map(move |node| (graph[node], group))
+            })
+            .collect()
     }
 
     fn collect_callees_in_body(cx: &LateContext<'_>, body_id: BodyId) -> Vec<Callee> {
@@ -309,6 +349,7 @@ impl NonTopologicallySortedFunctions {
     }
 
     fn find_violations(
+        &self,
         cx: &LateContext<'_>,
         constraints: &ConstraintGraph,
         functions: &HashMap<LocalDefId, Span>,
@@ -321,6 +362,14 @@ impl NonTopologicallySortedFunctions {
             .filter_map(|edge| {
                 let a = constraints.function_dag[edge.source()];
                 let b = constraints.function_dag[edge.target()];
+                // Keep the original constraint arbitration for pairs outside the group.
+                if self
+                    .recursive_groups
+                    .get(&a)
+                    .is_some_and(|group| self.recursive_groups.get(&b) == Some(group))
+                {
+                    return None;
+                }
                 let unit_a = constraints.unit_of(a);
                 let unit_b = constraints.unit_of(b);
                 let within_unit = unit_a == unit_b;
