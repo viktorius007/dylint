@@ -1,3 +1,6 @@
+// run-rustfix
+// rustfix-only-machine-applicable
+
 use std::env::*;
 
 fn read<VarError>(_: VarError) -> std::env::VarError {

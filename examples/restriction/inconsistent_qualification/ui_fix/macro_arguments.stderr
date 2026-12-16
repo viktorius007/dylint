@@ -1,0 +1,19 @@
+warning: inconsistent qualification
+  --> $DIR/macro_arguments.rs:16:25
+   |
+LL |     let actual = value!(support::VALUE);
+   |                         ^^^^^^^^^^^^^^ help: use the name in scope: `VALUE`
+   |
+note: `support::VALUE` was imported here
+  --> $DIR/macro_arguments.rs:9:1
+   |
+LL | use support::VALUE;
+   | ^^^^^^^^^^^^^^^^^^^
+note: the lint level is defined here
+  --> $DIR/macro_arguments.rs:4:9
+   |
+LL | #![warn(inconsistent_qualification)]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: 1 warning emitted
+

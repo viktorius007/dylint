@@ -1,0 +1,27 @@
+// run-rustfix
+// rustfix-only-machine-applicable
+
+mod support {
+    pub fn read() -> u8 {
+        7
+    }
+}
+
+mod tests {
+    use super::support;
+
+    pub fn check() {
+        assert_eq!(nested::check(), 7);
+    }
+
+    mod nested {
+        use super::support::read;
+        pub fn check() -> u8 {
+            read()
+        }
+    }
+}
+
+fn main() {
+    tests::check();
+}
