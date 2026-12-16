@@ -1,0 +1,21 @@
+error: function definitions are not topologically sorted
+  --> $DIR/compact_free.rs:5:1
+   |
+LL | fn callee() {}fn main() { callee(); }
+   | ^^^^^^^^^^^^^^ function `callee` should be defined after `main`
+   |
+   = help: move callee's definition to later in the module
+note: `callee` is called from `main` here
+  --> $DIR/compact_free.rs:5:27
+   |
+LL | fn callee() {}fn main() { callee(); }
+   |                           ^^^^^^^^
+   = note: requested on the command line with `-D non-topologically-sorted-functions`
+help: move the item after its predecessor
+   |
+LL - fn callee() {}fn main() { callee(); }
+LL + fn main() { callee(); }fn callee() {}
+   |
+
+error: aborting due to 1 previous error
+

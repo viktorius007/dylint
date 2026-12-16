@@ -1,0 +1,21 @@
+error: function definitions are not topologically sorted
+  --> $DIR/compact_method.rs:9:10
+   |
+LL | impl S { fn callee() {} /* callee */ fn caller() { Self::callee(); } }
+   |          ^^^^^^^^^^^^^^ function `S::callee` should be defined after `S::caller`
+   |
+   = help: move S::callee's definition to later in the impl block
+note: `S::callee` is called from `S::caller` here
+  --> $DIR/compact_method.rs:9:52
+   |
+LL | impl S { fn callee() {} /* callee */ fn caller() { Self::callee(); } }
+   |                                                    ^^^^^^^^^^^^^^
+   = note: requested on the command line with `-D non-topologically-sorted-functions`
+help: move the item after its predecessor
+   |
+LL - impl S { fn callee() {} /* callee */ fn caller() { Self::callee(); } }
+LL + impl S { fn caller() { Self::callee(); } fn callee() {} /* callee */ }
+   |
+
+error: aborting due to 1 previous error
+

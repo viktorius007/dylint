@@ -25,7 +25,7 @@ use rustc_hir::{
 };
 use rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
-use rustc_span::{BytePos, Span};
+use rustc_span::{BytePos, SourceFile, Span};
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
@@ -497,7 +497,7 @@ impl NonTopologicallySortedFunctions {
                 };
                 // Expanded definitions can have spans in the macro's source file. Compare their
                 // invocation locations, while retaining the original spans for diagnostics.
-                if span_a.source_callsite().lo() > span_b.source_callsite().hi() {
+                if span_a.source_callsite().lo() >= span_b.source_callsite().hi() {
                     let name_a = cx.tcx.def_path_str(a.to_def_id());
                     let name_b = cx.tcx.def_path_str(b.to_def_id());
                     let id_second_item = if within_unit { b } else { unit_b };
@@ -583,13 +583,13 @@ impl NonTopologicallySortedFunctions {
         }
         let source_map = cx.sess().source_map();
         let file = source_map.lookup_source_file(item.lo());
-        if file.is_imported() || !file.contains(after.hi()) || !file.normalized_pos.is_empty() {
+        if file.is_imported() || !file.contains(after.hi()) {
             return None;
         }
         let source = file.src.as_ref()?;
         let offset = |pos: BytePos| (pos - file.start_pos).0 as usize;
         let lo = Self::leading_trivia(source, offset(item.lo()))?;
-        let start = Self::line_start(source, lo)?;
+        let start = Self::line_start(source, lo).unwrap_or(lo);
         let end = Self::line_end(source, offset(item.hi()))?;
         let destination = Self::line_end(source, offset(after.hi()))?;
         if end > offset(after.lo())
@@ -602,26 +602,69 @@ impl NonTopologicallySortedFunctions {
             return None;
         }
 
-        // Carry a separating blank line when there is one. Rotate the line separator
-        // at EOF so the move preserves both the number of bytes and the number of lines.
-        let blank = usize::from(source[end..].starts_with('\n'));
-        let mut text = source[end..end + blank].to_owned();
-        let moved = source.get(start..end)?;
-        if source[..destination].ends_with('\n') {
-            text.push_str(moved);
+        // Carry a separating blank line when there is one. A compact item ends at
+        // its last token or comment. Remove its horizontal separator from the old site.
+        let whole_line = source[..end].ends_with('\n');
+        let removal_end = if whole_line {
+            end + usize::from(source[end..].starts_with('\n'))
         } else {
-            text.push('\n');
-            text.push_str(moved.strip_suffix('\n')?);
+            end + source[end..]
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count()
+        };
+        let mut text = if whole_line {
+            Self::original_text(&file, source, end..removal_end)
+        } else {
+            String::new()
+        };
+        let moved = Self::original_text(&file, source, start..end);
+        if source[..destination].ends_with('\n') {
+            let line_ending = Self::original_text(&file, source, destination - 1..destination);
+            if !whole_line {
+                let predecessor = offset(after.lo());
+                if let Some(line_start) = Self::line_start(source, predecessor) {
+                    text.push_str(&source[line_start..predecessor]);
+                }
+            }
+            text.push_str(&moved);
+            if !whole_line {
+                text.push_str(&line_ending);
+            }
+        } else if let Some(item_text) = moved.strip_suffix('\n') {
+            let item_text = item_text.strip_suffix('\r').unwrap_or(item_text);
+            let line_ending = &moved[item_text.len()..];
+            text.push_str(line_ending);
+            text.push_str(item_text);
+            if destination < source.len() {
+                text.push_str(line_ending);
+            }
+        } else {
+            text.push(' ');
+            text.push_str(&moved);
         }
 
         let pos = |index| file.start_pos + BytePos(index);
         let removal = item
             .with_lo(pos(u32::try_from(start).ok()?))
-            .with_hi(pos(u32::try_from(end + blank).ok()?));
+            .with_hi(pos(u32::try_from(removal_end).ok()?));
         let insertion = after
             .with_hi(pos(u32::try_from(destination).ok()?))
             .shrink_to_hi();
         Some((removal, insertion, text))
+    }
+
+    fn original_text(file: &SourceFile, source: &str, range: Range<usize>) -> String {
+        // rustc's source map strips a BOM and normalizes CRLF to LF. Diagnostic byte
+        // ranges use the original offsets, so restore each CR in the replacement.
+        let mut text = source[range.clone()].to_owned();
+        let changes = &file.normalized_pos;
+        let start = changes.partition_point(|pos| pos.pos.0 as usize <= range.start);
+        let end = changes.partition_point(|pos| pos.pos.0 as usize <= range.end);
+        for change in changes[start..end].iter().rev() {
+            text.insert(change.pos.0 as usize - 1 - range.start, '\r');
+        }
+        text
     }
 
     fn tokens(source: &str) -> Vec<(TokenKind, Range<usize>)> {
@@ -703,6 +746,7 @@ impl NonTopologicallySortedFunctions {
     fn line_end(source: &str, pos: usize) -> Option<usize> {
         let after = source.get(pos..)?;
         let mut consumed = 0;
+        let mut trailing_end = pos;
         for token in tokenize(after, FrontmatterAllowed::No) {
             let next = consumed + token.len as usize;
             match token.kind {
@@ -715,12 +759,12 @@ impl NonTopologicallySortedFunctions {
                 | TokenKind::BlockComment {
                     doc_style: None,
                     terminated: true,
-                } => {}
-                _ => return None,
+                } => trailing_end = pos + next,
+                _ => return Some(trailing_end),
             }
             consumed = next;
         }
-        Some(pos + consumed)
+        Some(trailing_end)
     }
 
     fn has_textual_macro_binding(source: &str) -> bool {
@@ -1001,4 +1045,26 @@ fn rustfix_reaches_a_stable_order_over_multiple_passes() {
     dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), "ui_fix")
         .rustc_flags(["--edition=2024"])
         .run();
+}
+
+#[test]
+fn restores_original_newlines_in_suggestions() {
+    rustc_span::create_default_session_globals_then(|| {
+        let file = SourceFile::new(
+            rustc_span::FileName::Custom("mixed line endings".to_owned()),
+            "\u{feff}α\r\nβ\r\n\n".to_owned(),
+            rustc_span::SourceFileHashAlgorithm::Sha256,
+            None,
+        )
+        .unwrap();
+        let source = file.src.as_ref().unwrap();
+        assert_eq!(
+            NonTopologicallySortedFunctions::original_text(&file, source, 0..3),
+            "α\r\n"
+        );
+        assert_eq!(
+            NonTopologicallySortedFunctions::original_text(&file, source, 3..7),
+            "β\r\n\n"
+        );
+    });
 }
