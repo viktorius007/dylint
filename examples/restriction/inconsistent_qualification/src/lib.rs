@@ -13,6 +13,7 @@ extern crate rustc_span;
 use clippy_utils::{
     diagnostics::{span_lint_and_then, span_lint_hir_and_then},
     in_automatically_derived,
+    paths::{PathNS, lookup_path},
 };
 use rustc_ast::{
     MacCall,
@@ -322,10 +323,20 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 item.span.ctxt().outer_expn_data().kind,
                 ExpnKind::AstPass(AstPass::StdImports)
             ) {
+                // The resolver uses this glob as a prelude without resolving its HIR path.
+                let path: Vec<_> = tree
+                    .prefix
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.name)
+                    .filter(|&name| name != kw::PathRoot)
+                    .collect();
                 self.prelude_names.extend(
-                    use_bindings(cx.tcx, tree, module.to_def_id())
+                    lookup_path(cx.tcx, PathNS::Type, &path)
                         .into_iter()
-                        .map(|(ident, ..)| ident.name),
+                        .flat_map(|id| cx.tcx.module_children(id))
+                        .filter(|child| child.vis.is_public())
+                        .map(|child| child.ident.name),
                 );
             }
             collect_use_names(
