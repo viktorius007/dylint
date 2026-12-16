@@ -1,0 +1,39 @@
+error: inconsistent qualification
+  --> $DIR/shadowed.rs:3:35
+   |
+LL | fn read<VarError>(_: VarError) -> std::env::VarError {
+   |                                   ^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::env` were imported here
+  --> $DIR/shadowed.rs:1:1
+   |
+LL | use std::env::*;
+   | ^^^^^^^^^^^^^^^^
+   = note: requested on the command line with `-D inconsistent-qualification`
+
+error: inconsistent qualification
+  --> $DIR/shadowed.rs:4:5
+   |
+LL |     std::env::VarError::NotPresent
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: items from `std::env` were imported here
+  --> $DIR/shadowed.rs:1:1
+   |
+LL | use std::env::*;
+   | ^^^^^^^^^^^^^^^^
+
+error: inconsistent qualification
+  --> $DIR/shadowed.rs:19:17
+   |
+LL |         let _ = environment::VarError::NotPresent;
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: `environment::VarError` was imported here
+  --> $DIR/shadowed.rs:15:5
+   |
+LL |     use std::env::VarError;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 3 previous errors
+

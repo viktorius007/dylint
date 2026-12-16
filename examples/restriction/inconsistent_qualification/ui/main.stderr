@@ -39,7 +39,9 @@ warning: inconsistent qualification
   --> $DIR/main.rs:29:24
    |
 LL |         assert_eq!(Err(std::env::VarError::NotPresent), var("LD_PRELOAD"));
-   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                        ------------------^^^^^^^^^^^^
+   |                        |
+   |                        help: use the name in scope: `VarError`
    |
 note: items from `std::env` were imported here
   --> $DIR/main.rs:26:5
@@ -63,7 +65,7 @@ warning: inconsistent qualification
   --> $DIR/main.rs:77:9
    |
 LL |         bar::Baz::new()
-   |         ^^^^^^^^
+   |         ^^^^^^^^ help: use the name in scope: `Baz`
    |
 note: `bar::Baz` was imported here
   --> $DIR/main.rs:74:5
@@ -75,7 +77,7 @@ warning: inconsistent qualification
   --> $DIR/main.rs:95:15
    |
 LL |         <_ as std::borrow::Borrow<T>>::borrow(x)
-   |               ^^^^^^^^^^^^^^^^^^^
+   |               ^^^^^^^^^^^^^^^^^^^ help: use the name in scope: `Borrow`
    |
 note: `std::borrow::Borrow` was imported here
   --> $DIR/main.rs:92:5
@@ -87,7 +89,7 @@ warning: inconsistent qualification
   --> $DIR/main.rs:104:9
    |
 LL |         bar::baz::qux()
-   |         ^^^^^^^^
+   |         ^^^^^^^^ help: use the name in scope: `baz`
    |
 note: `bar::baz` was imported here
   --> $DIR/main.rs:101:5

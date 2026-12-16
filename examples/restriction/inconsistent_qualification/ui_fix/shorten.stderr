@@ -1,0 +1,41 @@
+error: inconsistent qualification
+  --> $DIR/shorten.rs:13:18
+   |
+LL |     let _: u32 = values::read();
+   |                  ^^^^^^^^^^^^ help: use the name in scope: `get`
+   |
+note: `values::read` was imported here
+  --> $DIR/shorten.rs:9:5
+   |
+LL |     use values::read as get;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: requested on the command line with `-D inconsistent-qualification`
+
+error: inconsistent qualification
+  --> $DIR/shorten.rs:14:30
+   |
+LL |     let _: &str = <String as std::borrow::Borrow<str>>::borrow(&String::new());
+   |                              ^^^^^^^^^^^^^^^^^^^ help: use the name in scope: `Read`
+   |
+note: `std::borrow::Borrow` was imported here
+  --> $DIR/shorten.rs:4:1
+   |
+LL | use std::borrow::Borrow as Read;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: inconsistent qualification
+  --> $DIR/shorten.rs:15:13
+   |
+LL |     let _ = std::env::VarError::NotPresent;
+   |             ------------------^^^^^^^^^^^^
+   |             |
+   |             help: use the name in scope: `VarError`
+   |
+note: items from `std::env` were imported here
+  --> $DIR/shorten.rs:5:1
+   |
+LL | use std::env::*;
+   | ^^^^^^^^^^^^^^^^
+
+error: aborting due to 3 previous errors
+

@@ -9,10 +9,16 @@ not both.
 
 Mixing the two styles can lead to confusing code.
 
-### Known problems
+### Automatic fixes
 
-- No exception is made for for qualifications required for disambiguation.
-- Re-exports may not be handled correctly.
+When an in-scope name resolves to the same definition, the lint can suggest
+shortening the path. Use `cargo dylint --fix --lib inconsistent_qualification`
+to apply machine-applicable suggestions.
+
+A finding has no automatic fix if shortening the path requires an additional
+import, resolves to a different or ambiguous name, can leave an imported
+qualifier unused, or still leaves inconsistent qualification. Re-exports may
+affect which paths the lint reports.
 
 ### Example
 

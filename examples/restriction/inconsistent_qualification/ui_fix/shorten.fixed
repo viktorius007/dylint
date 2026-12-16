@@ -1,0 +1,22 @@
+// run-rustfix
+// rustfix-only-machine-applicable
+
+use std::borrow::Borrow as Read;
+use std::env::*;
+
+fn main() {
+    let _: &str = Read::<str>::borrow("");
+    use values::read as get;
+
+    let _ = var("PATH");
+    let _ = get();
+    let _: u32 = get();
+    let _: &str = <String as Read<str>>::borrow(&String::new());
+    let _ = VarError::NotPresent;
+}
+
+mod values {
+    pub fn read() -> u32 {
+        42
+    }
+}
