@@ -18,15 +18,15 @@ use daggy::{
 };
 use rustc_errors::Applicability;
 use rustc_hir::{
-    BodyId, Expr, ExprKind, ImplItemKind, Item, ItemKind, Mod,
+    BodyId, Expr, ExprKind, ImplItemKind, ItemKind, Mod,
     def::DefKind,
-    def_id::{DefId, LocalDefId, LocalModId},
+    def_id::{CRATE_MOD_ID, DefId, LocalDefId, LocalModId},
     intravisit::{self, Visitor},
 };
 use rustc_lexer::{DocStyle, FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_span::{
-    BytePos, SourceFile, Span,
+    BytePos, FileName, SourceFile, Span,
     hygiene::{ExpnKind, MacroKind},
 };
 use serde::Deserialize;
@@ -106,6 +106,9 @@ struct NonTopologicallySortedFunctions {
     recursive_groups: HashMap<LocalDefId, usize>,
     fix_windows: Vec<Span>,
     shared_item_spans: HashSet<(BytePos, BytePos)>,
+    shared_file_starts: HashMap<BytePos, BytePos>,
+    source_conflicts: HashMap<(BytePos, BytePos), usize>,
+    module_constraints: HashMap<LocalModId, ConstraintGraph>,
 }
 
 struct Callee {
@@ -219,77 +222,50 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
                 }
             }
         }
+
+        // Normalize aliases of a shared source file without merging independent files
+        // that happen to contain identical text.
+        let mut canonical_starts = HashMap::new();
+        for file in source_map.files().iter() {
+            if !self
+                .shared_item_spans
+                .contains(&(file.start_pos, file.end_position()))
+            {
+                continue;
+            }
+            if let FileName::Real(name) = &file.name
+                && let Some(path) = name.local_path().and_then(|path| path.canonicalize().ok())
+            {
+                let original = *canonical_starts.entry(path).or_insert(file.start_pos);
+                self.shared_file_starts.insert(file.start_pos, original);
+            }
+        }
+
+        let modules = cx.tcx.hir_crate_items(()).free_items().filter_map(|id| {
+            let item = cx.tcx.hir_item(id);
+            matches!(item.kind, ItemKind::Mod(..))
+                .then_some(LocalModId::new_unchecked(item.owner_id.def_id))
+        });
+        self.module_constraints = std::iter::once(CRATE_MOD_ID)
+            .chain(modules)
+            .map(|id| {
+                let (module, _) = cx.tcx.hir_get_module(id);
+                (id, self.collect_module_constraints(cx, module))
+            })
+            .collect();
+        self.source_conflicts = self.find_source_conflicts(cx);
     }
 
     fn check_mod(
         &mut self,
         cx: &LateContext<'tcx>,
-        module: &'tcx Mod<'tcx>,
-        _module_id: LocalModId,
+        _module: &'tcx Mod<'tcx>,
+        module_id: LocalModId,
     ) {
-        // Collect module-level functions and associated functions and methods from `impl` blocks
-        // in source order.
-        let mut macro_definitions = Vec::new();
-        let mut def_order: Vec<LocalDefId> = vec![];
-        let mut functions: HashMap<LocalDefId, Span> = HashMap::new();
-        let mut unit_spans: HashMap<LocalDefId, Span> = HashMap::new();
-        let mut function_unit_map: HashMap<LocalDefId, LocalDefId> = HashMap::new();
-        let mut add_function = |local_def_id, span, unit, unit_span| {
-            if self.config.check_test_functions || !is_test_function(cx.tcx, local_def_id) {
-                def_order.push(local_def_id);
-                functions.insert(local_def_id, span);
-                function_unit_map.insert(local_def_id, unit);
-                unit_spans.insert(unit, unit_span);
-            }
-        };
-
-        for item_id in module.item_ids {
-            let item: &Item<'tcx> = cx.tcx.hir_item(*item_id);
-            match item.kind {
-                ItemKind::Fn { .. } => add_function(
-                    item.owner_id.def_id,
-                    item.span,
-                    item.owner_id.def_id,
-                    item.span,
-                ),
-                ItemKind::Impl(impl_) => {
-                    for impl_item_id in impl_.items {
-                        let impl_item = cx.tcx.hir_impl_item(*impl_item_id);
-                        if let ImplItemKind::Fn(..) = impl_item.kind {
-                            add_function(
-                                impl_item.owner_id.def_id,
-                                impl_item.span,
-                                item.owner_id.def_id,
-                                item.span,
-                            );
-                        }
-                    }
-                }
-                ItemKind::Macro(_, definition, _) if definition.macro_rules => {
-                    macro_definitions.push(item.span.source_callsite());
-                }
-                _ => {}
-            }
-        }
-
-        if def_order.len() < 2 {
+        let Some(constraints) = self.module_constraints.remove(&module_id) else {
             return;
-        }
-
-        let mut constraints =
-            ConstraintGraph::new(function_unit_map, self.config.impl_blocks_before_functions);
-        let calls = def_order
-            .into_iter()
-            .filter_map(|id| self.calls.get(&id).map(|callees| (id, callees)));
-        for (caller_id, callees) in calls.clone() {
-            self.build_caller_callee_constraint(caller_id, callees, &mut constraints);
-        }
-
-        for (caller_id, callees) in calls {
-            self.build_call_order_constraints(caller_id, callees, &mut constraints);
-        }
-
-        let violations = Self::find_violations(cx, &constraints, &functions, &unit_spans);
+        };
+        let violations = self.find_violations(cx, &constraints);
 
         let level = cx.get_lint_level_spec(NON_TOPOLOGICALLY_SORTED_FUNCTIONS);
         let edits: Vec<_> = violations
@@ -312,14 +288,14 @@ impl<'tcx> LateLintPass<'tcx> for NonTopologicallySortedFunctions {
                     return None;
                 }
                 let peers = match violation.move_kind {
-                    MoveKind::FunctionWithinImpl => &functions,
-                    MoveKind::FunctionInModule | MoveKind::ImplBlock => &unit_spans,
+                    MoveKind::FunctionWithinImpl => &constraints.functions,
+                    MoveKind::FunctionInModule | MoveKind::ImplBlock => &constraints.unit_spans,
                 };
                 self.move_item(
                     cx,
                     violation.span_second_item,
                     violation.span_first_item,
-                    &macro_definitions,
+                    &constraints.macro_definitions,
                     peers,
                 )
             })
@@ -394,6 +370,9 @@ impl NonTopologicallySortedFunctions {
             recursive_groups: HashMap::new(),
             fix_windows: Vec::new(),
             shared_item_spans: HashSet::new(),
+            shared_file_starts: HashMap::new(),
+            source_conflicts: HashMap::new(),
+            module_constraints: HashMap::new(),
         }
     }
 
@@ -474,55 +453,133 @@ impl NonTopologicallySortedFunctions {
         }
     }
 
+    fn collect_module_constraints(
+        &self,
+        cx: &LateContext<'_>,
+        module: &Mod<'_>,
+    ) -> ConstraintGraph {
+        // Collect module-level functions and associated functions and methods from `impl` blocks
+        // in source order.
+        let mut macro_definitions = Vec::new();
+        let mut def_order: Vec<LocalDefId> = vec![];
+        let mut functions: HashMap<LocalDefId, Span> = HashMap::new();
+        let mut unit_spans: HashMap<LocalDefId, Span> = HashMap::new();
+        let mut function_unit_map: HashMap<LocalDefId, LocalDefId> = HashMap::new();
+        let mut add_function = |local_def_id, span, unit, unit_span| {
+            if self.config.check_test_functions || !is_test_function(cx.tcx, local_def_id) {
+                def_order.push(local_def_id);
+                functions.insert(local_def_id, span);
+                function_unit_map.insert(local_def_id, unit);
+                unit_spans.insert(unit, unit_span);
+            }
+        };
+
+        for item_id in module.item_ids {
+            let item = cx.tcx.hir_item(*item_id);
+            match item.kind {
+                ItemKind::Fn { .. } => add_function(
+                    item.owner_id.def_id,
+                    item.span,
+                    item.owner_id.def_id,
+                    item.span,
+                ),
+                ItemKind::Impl(impl_) => {
+                    for impl_item_id in impl_.items {
+                        let impl_item = cx.tcx.hir_impl_item(*impl_item_id);
+                        if let ImplItemKind::Fn(..) = impl_item.kind {
+                            add_function(
+                                impl_item.owner_id.def_id,
+                                impl_item.span,
+                                item.owner_id.def_id,
+                                item.span,
+                            );
+                        }
+                    }
+                }
+                ItemKind::Macro(_, definition, _) if definition.macro_rules => {
+                    macro_definitions.push(item.span.source_callsite());
+                }
+                _ => {}
+            }
+        }
+
+        let mut constraints =
+            ConstraintGraph::new(function_unit_map, self.config.impl_blocks_before_functions);
+        let calls = def_order
+            .into_iter()
+            .filter_map(|id| self.calls.get(&id).map(|callees| (id, callees)));
+        for (caller_id, callees) in calls.clone() {
+            self.build_caller_callee_constraint(caller_id, callees, &mut constraints);
+        }
+
+        for (caller_id, callees) in calls {
+            self.build_call_order_constraints(caller_id, callees, &mut constraints);
+        }
+
+        constraints.functions = functions;
+        constraints.unit_spans = unit_spans;
+        constraints.macro_definitions = macro_definitions;
+        constraints
+    }
+
+    fn source_range(&self, cx: &LateContext<'_>, span: Span) -> (BytePos, BytePos) {
+        let site = span.source_callsite();
+        let file = cx.sess().source_map().lookup_source_file(site.lo());
+        if let Some(&start) = self.shared_file_starts.get(&file.start_pos) {
+            (
+                start + (site.lo() - file.start_pos),
+                start + (site.hi() - file.start_pos),
+            )
+        } else {
+            (site.lo(), site.hi())
+        }
+    }
+
+    fn find_source_conflicts(&self, cx: &LateContext<'_>) -> HashMap<(BytePos, BytePos), usize> {
+        // Multiple definitions can use one written invocation, and modules can
+        // share written items. A cycle over those positions has no written order.
+        let mut graph = DiGraph::<_, ()>::new();
+        let mut nodes = HashMap::new();
+        for constraints in self.module_constraints.values() {
+            for (a, b, _) in constraints.order_edges() {
+                let (first, second) = constraints.item_spans(a, b);
+                let first = self.source_range(cx, first);
+                let second = self.source_range(cx, second);
+                if first != second {
+                    let from = *nodes.entry(first).or_insert_with(|| graph.add_node(first));
+                    let to = *nodes
+                        .entry(second)
+                        .or_insert_with(|| graph.add_node(second));
+                    graph.update_edge(from, to, ());
+                }
+            }
+        }
+        Self::cyclic_members(kosaraju_scc(&graph))
+            .into_iter()
+            .map(|(node, group)| (graph[node], group))
+            .collect()
+    }
+
     fn find_violations(
+        &self,
         cx: &LateContext<'_>,
         constraints: &ConstraintGraph,
-        functions: &HashMap<LocalDefId, Span>,
-        unit_spans: &HashMap<LocalDefId, Span>,
     ) -> Vec<Violation> {
-        let units_in_conflict = Self::cyclic_members(kosaraju_scc(&constraints.unit_graph));
-        let internal_edges = EdgeFiltered::from_fn(&constraints.function_graph, |edge| {
-            let graph = &constraints.function_graph;
-            constraints.unit_of(graph[edge.source()]) == constraints.unit_of(graph[edge.target()])
-        });
-        let functions_in_conflict = Self::cyclic_members(kosaraju_scc(&internal_edges));
-
         let mut violations: Vec<Violation> = constraints
-            .function_graph
-            .raw_edges()
-            .iter()
-            .filter_map(|edge| {
-                let a = constraints.function_graph[edge.source()];
-                let b = constraints.function_graph[edge.target()];
-                let unit_a = constraints.unit_of(a);
+            .order_edges()
+            .filter_map(|(a, b, reason)| {
                 let unit_b = constraints.unit_of(b);
-                let within_unit = unit_a == unit_b;
-                let (groups, from, to) = if within_unit {
-                    (&functions_in_conflict, edge.source(), edge.target())
-                } else {
-                    (
-                        &units_in_conflict,
-                        constraints.unit_node_indices[&unit_a],
-                        constraints.unit_node_indices[&unit_b],
-                    )
-                };
-                if groups
-                    .get(&from)
-                    .is_some_and(|group| groups.get(&to) == Some(group))
+                let within_unit = constraints.unit_of(a) == unit_b;
+                let (span_a, span_b) = constraints.item_spans(a, b);
+                let source_a = self.source_range(cx, span_a);
+                let source_b = self.source_range(cx, span_b);
+                if self
+                    .source_conflicts
+                    .get(&source_a)
+                    .is_some_and(|group| self.source_conflicts.get(&source_b) == Some(group))
                 {
                     return None;
                 }
-                // Compare unit spans across units, but function spans within one `impl` block.
-                let span_a = if within_unit {
-                    functions.get(&a)?
-                } else {
-                    unit_spans.get(&unit_a)?
-                };
-                let span_b = if within_unit {
-                    functions.get(&b)?
-                } else {
-                    unit_spans.get(&unit_b)?
-                };
                 // Expanded definitions can have spans in the macro's source file. Compare their
                 // invocation locations, while retaining the original spans for diagnostics.
                 if span_a.source_callsite().lo() >= span_b.source_callsite().hi() {
@@ -531,7 +588,7 @@ impl NonTopologicallySortedFunctions {
                     let (id_first_item, id_second_item) = if within_unit {
                         (a, b)
                     } else {
-                        (unit_a, unit_b)
+                        (constraints.unit_of(a), unit_b)
                     };
                     let move_kind = if unit_b == b {
                         MoveKind::FunctionInModule
@@ -541,15 +598,15 @@ impl NonTopologicallySortedFunctions {
                         MoveKind::ImplBlock
                     };
                     let violation = Violation {
-                        span_first_item: *span_a,
-                        span_second_item: *span_b,
+                        span_first_item: span_a,
+                        span_second_item: span_b,
                         id_first_item,
                         id_second_item,
                         path_second_item: cx.tcx.def_path_str(id_second_item.to_def_id()),
                         name_first_fn: name_a,
                         name_second_fn: name_b,
                         move_kind,
-                        reason: edge.weight,
+                        reason,
                     };
                     Some(violation)
                 } else {
@@ -957,6 +1014,9 @@ impl NonTopologicallySortedFunctions {
 }
 
 struct ConstraintGraph {
+    functions: HashMap<LocalDefId, Span>,
+    unit_spans: HashMap<LocalDefId, Span>,
+    macro_definitions: Vec<Span>,
     function_graph: DiGraph<LocalDefId, ConstraintReason>,
     function_node_indices: HashMap<LocalDefId, NodeIndex>,
     // Each free function and each impl block moves as one unit.
@@ -972,6 +1032,9 @@ impl ConstraintGraph {
         impl_blocks_before_functions: bool,
     ) -> Self {
         Self {
+            functions: HashMap::new(),
+            unit_spans: HashMap::new(),
+            macro_definitions: Vec::new(),
             function_graph: DiGraph::new(),
             function_node_indices: HashMap::new(),
             unit_graph: DiGraph::new(),
@@ -1027,6 +1090,49 @@ impl ConstraintGraph {
                 .entry(after_unit)
                 .or_insert_with(|| self.unit_graph.add_node(after_unit));
             self.unit_graph.update_edge(from, to, ());
+        }
+    }
+
+    fn order_edges(&self) -> impl Iterator<Item = (LocalDefId, LocalDefId, ConstraintReason)> + '_ {
+        let units_in_conflict =
+            NonTopologicallySortedFunctions::cyclic_members(kosaraju_scc(&self.unit_graph));
+        let internal_edges = EdgeFiltered::from_fn(&self.function_graph, |edge| {
+            self.unit_of(self.function_graph[edge.source()])
+                == self.unit_of(self.function_graph[edge.target()])
+        });
+        let functions_in_conflict =
+            NonTopologicallySortedFunctions::cyclic_members(kosaraju_scc(&internal_edges));
+
+        self.function_graph
+            .raw_edges()
+            .iter()
+            .filter_map(move |edge| {
+                let a = self.function_graph[edge.source()];
+                let b = self.function_graph[edge.target()];
+                let unit_a = self.unit_of(a);
+                let unit_b = self.unit_of(b);
+                let (groups, from, to) = if unit_a == unit_b {
+                    (&functions_in_conflict, edge.source(), edge.target())
+                } else {
+                    (
+                        &units_in_conflict,
+                        self.unit_node_indices[&unit_a],
+                        self.unit_node_indices[&unit_b],
+                    )
+                };
+                (!groups
+                    .get(&from)
+                    .is_some_and(|group| groups.get(&to) == Some(group)))
+                .then_some((a, b, edge.weight))
+            })
+    }
+
+    fn item_spans(&self, a: LocalDefId, b: LocalDefId) -> (Span, Span) {
+        let (unit_a, unit_b) = (self.unit_of(a), self.unit_of(b));
+        if unit_a == unit_b {
+            (self.functions[&a], self.functions[&b])
+        } else {
+            (self.unit_spans[&unit_a], self.unit_spans[&unit_b])
         }
     }
 

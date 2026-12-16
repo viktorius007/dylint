@@ -1,0 +1,11 @@
+warning: this lint expectation is unfulfilled
+  --> $DIR/impossible_order_expect.rs:1:11
+   |
+LL | #![expect(non_topologically_sorted_functions, reason = "the written order is fixed")]
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: the written order is fixed
+   = note: `#[warn(unfulfilled_lint_expectations)]` on by default
+
+warning: 1 warning emitted
+
