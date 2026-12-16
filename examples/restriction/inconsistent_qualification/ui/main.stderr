@@ -89,7 +89,7 @@ warning: inconsistent qualification
   --> $DIR/main.rs:104:9
    |
 LL |         bar::baz::qux()
-   |         ^^^^^^^^ help: use the name in scope: `baz`
+   |         ^^^^^^^^
    |
 note: `bar::baz` was imported here
   --> $DIR/main.rs:101:5

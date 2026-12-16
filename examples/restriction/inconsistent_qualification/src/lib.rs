@@ -15,7 +15,7 @@ use rustc_hir::{
     def_id::{CRATE_DEF_ID, DefId},
     intravisit::{Visitor, walk_item},
 };
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass, LintContext, builtin::UNUSED_IMPORTS};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{Ident, Span, Symbol, symbol::kw};
 
@@ -365,7 +365,19 @@ fn binding_is_visible(
             let explicit = matches().any(|(_, _, explicit)| *explicit);
             let mut resolved = matches().filter(|(_, _, named)| *named == explicit);
             if let Some((_, res, _)) = resolved.next() {
-                return *res == target && resolved.all(|(_, res, _)| *res == target);
+                return *res == target
+                    && resolved.all(|(_, res, _)| *res == target)
+                    && !block.stmts.iter().any(|stmt| {
+                        let StmtKind::Item(id) = stmt.kind else {
+                            return false;
+                        };
+                        let item = tcx.hir_item(id);
+                        matches!(&item.kind, ItemKind::Use(tree)
+                        if import_is_expected_unused(tcx, item.hir_id())
+                            && use_bindings(tcx, tree, module).iter().any(|(name, res, named)| {
+                                name.name == ident.name && *res == target && *named == explicit
+                            }))
+                    });
             }
         }
     }
@@ -374,8 +386,20 @@ fn binding_is_visible(
             child.ident.normalize_to_macros_2_0() == ident.normalize_to_macros_2_0()
                 && child.res.opt_def_id() == target.opt_def_id()
                 && child.res.ns() == namespace
+                && !child.reexport_chain.iter().any(|reexport| {
+                    reexport.id().and_then(DefId::as_local).is_some_and(|id| {
+                        import_is_expected_unused(tcx, tcx.local_def_id_to_hir_id(id))
+                    })
+                })
         })
     })
+}
+
+fn import_is_expected_unused(tcx: TyCtxt<'_>, hir_id: HirId) -> bool {
+    // Using an import annotated with `expect(unused_imports)` can make the
+    // expectation unfulfilled, which may be denied in the crate.
+    tcx.lint_level_spec_at_node(UNUSED_IMPORTS, hir_id)
+        .is_expect()
 }
 
 fn scope_has_local(tcx: TyCtxt<'_>, node: Node<'_>, ident: Ident) -> bool {

@@ -17,8 +17,9 @@ to apply machine-applicable suggestions.
 
 A finding has no automatic fix if shortening the path requires an additional
 import, resolves to a different or ambiguous name, can leave an imported
-qualifier unused, or still leaves inconsistent qualification. Re-exports may
-affect which paths the lint reports.
+qualifier unused, can leave an unused-import expectation unfulfilled, or still
+leaves inconsistent qualification. Re-exports may affect which paths the lint
+reports.
 
 ### Example
 
