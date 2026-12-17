@@ -36,11 +36,17 @@ dylint_linting::declare_late_lint! {
     /// Use instead:
     ///
     /// ```rust
-    /// const RUSTFLAGS: &str = "RUSTFLAGS";
-    /// let _ = std::env::var(RUSTFLAGS);
-    /// unsafe {
-    ///     std::env::remove_var(RUSTFLAGS);
+    /// mod environment {
+    ///     pub struct Variable(&'static str);
+    ///     pub struct Value(String);
+    ///     impl Variable {
+    ///         pub fn read(&self) -> Result<Value, std::env::VarError> {
+    ///             std::env::var(self.0).map(Value)
+    ///         }
+    ///     }
+    ///     pub const RUSTFLAGS: Variable = Variable("RUSTFLAGS");
     /// }
+    /// let _ = environment::RUSTFLAGS.read();
     /// ```
     pub ENV_LITERAL,
     Warn,
@@ -57,7 +63,8 @@ impl<'tcx> LateLintPass<'tcx> for EnvLiteral {
                 == [def_id]
                 || lookup_path_str(cx.tcx, PathNS::Value, &paths::ENV_SET_VAR.join("::"))
                     == [def_id]
-                || ENV_VAR.matches_path(cx, callee))
+                || ENV_VAR.matches_path(cx, callee)
+                || lookup_path_str(cx.tcx, PathNS::Value, "std::env::var_os") == [def_id])
             && !args.is_empty()
             && let ExprKind::Lit(lit) = &args[0].kind
             && let LitKind::Str(symbol, _) = lit.node
@@ -70,7 +77,7 @@ impl<'tcx> LateLintPass<'tcx> for EnvLiteral {
                 args[0].span,
                 "referring to an environment variable with a string literal is error prone",
                 None,
-                format!("define a constant `{s}` and use that instead"),
+                format!("name `{s}` once, as a typed constant whose module reads the variable and returns a typed value"),
             );
         }
     }

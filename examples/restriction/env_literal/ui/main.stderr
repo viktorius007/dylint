@@ -4,7 +4,7 @@ warning: referring to an environment variable with a string literal is error pro
 LL |     let _ = std::env::var("RUSTFLAGS");
    |                           ^^^^^^^^^^^
    |
-   = help: define a constant `RUSTFLAGS` and use that instead
+   = help: name `RUSTFLAGS` once, as a typed constant whose module reads the variable and returns a typed value
    = note: `#[warn(env_literal)]` on by default
 
 warning: referring to an environment variable with a string literal is error prone
@@ -13,7 +13,15 @@ warning: referring to an environment variable with a string literal is error pro
 LL |     std::env::remove_var("RUSTFALGS");
    |                          ^^^^^^^^^^^
    |
-   = help: define a constant `RUSTFALGS` and use that instead
+   = help: name `RUSTFALGS` once, as a typed constant whose module reads the variable and returns a typed value
 
-warning: 2 warnings emitted
+warning: referring to an environment variable with a string literal is error prone
+  --> $DIR/main.rs:4:30
+   |
+LL |     let _ = std::env::var_os("RUSTFLAGS");
+   |                              ^^^^^^^^^^^
+   |
+   = help: name `RUSTFLAGS` once, as a typed constant whose module reads the variable and returns a typed value
+
+warning: 3 warnings emitted
 

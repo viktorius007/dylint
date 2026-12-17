@@ -20,9 +20,15 @@ unsafe {
 Use instead:
 
 ```rust
-const RUSTFLAGS: &str = "RUSTFLAGS";
-let _ = std::env::var(RUSTFLAGS);
-unsafe {
-    std::env::remove_var(RUSTFLAGS);
+mod environment {
+    pub struct Variable(&'static str);
+    pub struct Value(String);
+    impl Variable {
+        pub fn read(&self) -> Result<Value, std::env::VarError> {
+            std::env::var(self.0).map(Value)
+        }
+    }
+    pub const RUSTFLAGS: Variable = Variable("RUSTFLAGS");
 }
+let _ = environment::RUSTFLAGS.read();
 ```
