@@ -8,6 +8,12 @@ This file records user-facing changes to packages `cargo_dylint`, `dylint`, `dyl
 - Example lint libraries build on `nightly-2026-12-10`
 - `non_topologically_sorted_functions`: add the `impl_blocks_before_functions` option, which drops every constraint that would put a module-level function before an `impl` block; Clippy's `arbitrary_source_item_ordering` with its default module item groupings requires the opposite order
 
+## 6.7.0
+
+- FEATURE: Enable `default_field_values` in Cargo configuration files when upgrading across nightly-2026-10-22 ([02aa08a](https://github.com/trailofbits/dylint/commit/02aa08afb6633a0e5110559eb59c5227b6c7a84c))
+- Dependency updates
+  - `paste` replaced with `pastey` in `dylint_linting` ([#2233](https://github.com/trailofbits/dylint/pull/2233))&mdash;thanks [@cmclaughlin](https://github.com/cmclaughlin)
+
 ## 6.6.0
 
 - FEATURE: Expand a leading `~` path component in `DYLINT_CLIPPY_REPO`, `DYLINT_HOME`, `DYLINT_LIBRARIES_DIR`, and each entry in `DYLINT_LIBRARY_PATH` (deprecated) ([1075d04](https://github.com/trailofbits/dylint/commit/1075d04593e7911f098448fcb9868fce02085669))

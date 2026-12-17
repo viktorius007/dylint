@@ -69,7 +69,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arg_iter"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_linting",
@@ -200,7 +200,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "commented_out_code"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_linting",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "concatenable_format_args"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_linting",
@@ -324,13 +324,13 @@ dependencies = [
 
 [[package]]
 name = "dir_entry_path_file_name"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_internal",
  "dylint_linting",
  "dylint_testing",
- "walkdir 3.1.0",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -362,7 +362,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dylint"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "dylint_internal"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "dylint_linting"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "cargo_metadata",
  "dylint_internal",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "dylint_testing"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "escaping_doc_link"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "cargo-util",
  "cargo_metadata",
@@ -496,9 +496,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "filetime"
-version = "0.2.29"
+version = "0.2.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
 dependencies = [
  "cfg-if",
  "libc",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "inconsistent_struct_pattern"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_linting",
@@ -620,9 +620,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
@@ -686,9 +686,9 @@ dependencies = [
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -747,7 +747,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "local_ref_cell"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_internal",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "nonexistent_path_in_comment"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "cargo_metadata",
  "clippy_utils",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "redundant_reference"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_linting",
@@ -1078,7 +1078,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "supplementary"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "arg_iter",
  "commented_out_code",
@@ -1119,9 +1119,9 @@ dependencies = [
 
 [[package]]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
@@ -1259,9 +1259,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-core",
@@ -1269,12 +1269,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-core"
-version = "0.1.36"
+version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
-dependencies = [
- "once_cell",
-]
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "typenum"
@@ -1302,7 +1299,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unnamed_constant"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_linting",
@@ -1312,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "unnecessary_borrow_mut"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_internal",
@@ -1322,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "unnecessary_conversion_for_trait"
-version = "6.6.0"
+version = "6.7.0"
 dependencies = [
  "clippy_utils",
  "dylint_internal",
@@ -1355,9 +1352,9 @@ dependencies = [
 
 [[package]]
 name = "walkdir"
-version = "3.1.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6897e18abc193f58aec41069822e567ed64bd0a906f9fcf8165cc6e64c0f4ed7"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
 dependencies = [
  "cc",
  "libc",

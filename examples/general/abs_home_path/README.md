@@ -22,17 +22,13 @@ without the libtest harness (`harness = false`).
 ### Example
 
 ```rust
-fn main() {
-    let path = option_env!("CARGO");
-    println!("{:?}", path);
-}
+let path = option_env!("CARGO");
+println!("{:?}", path);
 ```
 
 Use instead:
 
 ```rust
-fn main() {
-    let path = std::env::var("CARGO");
-    println!("{:?}", path);
-}
+let path = std::env::var("CARGO");
+println!("{:?}", path);
 ```

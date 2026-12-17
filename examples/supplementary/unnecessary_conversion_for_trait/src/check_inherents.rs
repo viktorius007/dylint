@@ -1,9 +1,9 @@
-use super::{IGNORED_INHERENTS, WATCHED_INHERENTS};
+use super::{IGNORED_INHERENTS, WATCHED_INHERENTS, caller_clauses};
 use clippy_utils::paths::{PathNS, lookup_path};
 use dylint_internal::match_def_path;
 use rustc_hir::{Safety, def_id::DefId};
 use rustc_lint::LateContext;
-use rustc_middle::ty::{self, CallerBoundsIterator as _, TypeFolder, fast_reject::SimplifiedType};
+use rustc_middle::ty::{self, TypeFolder, fast_reject::SimplifiedType};
 use rustc_span::{Symbol, symbol::sym};
 
 #[expect(clippy::too_many_lines)]
@@ -270,24 +270,19 @@ fn strip_as_ref<'tcx>(
     def_id: DefId,
     ty: ty::Ty<'tcx>,
 ) -> Option<ty::Ty<'tcx>> {
-    cx.tcx
-        .param_env(def_id)
-        .caller_bounds()
-        .all_clauses_interned(cx.tcx)
-        .iter()
-        .find_map(|clause| {
-            if let ty::ClauseKind::Trait(ty::TraitClause { trait_ref, .. }) =
-                clause.kind().skip_binder()
-                && cx.tcx.get_diagnostic_item(sym::AsRef) == Some(trait_ref.def_id)
-                && let [self_arg, subst_arg] = trait_ref.args.as_slice()
-                && self_arg.kind() == ty::GenericArgKind::Type(ty)
-                && let ty::GenericArgKind::Type(subst_ty) = subst_arg.kind()
-            {
-                Some(subst_ty)
-            } else {
-                None
-            }
-        })
+    caller_clauses(cx, def_id).find_map(|clause| {
+        if let ty::ClauseKind::Trait(ty::TraitClause { trait_ref, .. }) =
+            clause.kind().skip_binder()
+            && cx.tcx.get_diagnostic_item(sym::AsRef) == Some(trait_ref.def_id)
+            && let [self_arg, subst_arg] = trait_ref.args.as_slice()
+            && self_arg.kind() == ty::GenericArgKind::Type(ty)
+            && let ty::GenericArgKind::Type(subst_ty) = subst_arg.kind()
+        {
+            Some(subst_ty)
+        } else {
+            None
+        }
+    })
 }
 
 fn is_primitive_impl(path: &[&str]) -> bool {

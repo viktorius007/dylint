@@ -1,6 +1,6 @@
 [package]
 name = "dylint"
-version = "6.6.0"
+version = "6.7.0"
 authors = ["Samuel E. Moelius III <sam@moeli.us>"]
 description = "A tool for running Rust lints from dynamic libraries"
 edition = "2024"
@@ -39,10 +39,11 @@ syntect = { workspace = true, features = [
 ], optional = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 
-dylint_internal = { version = "=6.6.0", path = "../internal", features = [
+dylint_internal = { version = "=6.7.0", path = "../internal", features = [
     "config",
     "git",
     "link",
@@ -58,14 +59,14 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [build-dependencies]
-dylint_internal = { version = "=6.6.0", path = "../internal", features = [
+dylint_internal = { version = "=6.7.0", path = "../internal", features = [
     "cargo",
 ] }
 
 [dev-dependencies]
 env_logger = { workspace = true }
 
-dylint_internal = { version = "=6.6.0", path = "../internal", features = [
+dylint_internal = { version = "=6.7.0", path = "../internal", features = [
     "examples",
 ] }
 
@@ -79,6 +80,7 @@ package_options = [
     "heck",
     "rewriter",
     "syntect",
+    "toml_edit",
     "walkdir",
 ]
 __cargo_cli = [

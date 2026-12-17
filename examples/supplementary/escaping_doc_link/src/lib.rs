@@ -52,6 +52,10 @@ struct EscapingDocLink {
 
 impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
     fn check_attribute(&mut self, cx: &LateContext<'tcx>, attr: &'tcx Attribute) {
+        let Attribute::Parsed(AttributeKind::DocComment { span, .. }) = attr else {
+            return;
+        };
+
         let Some(source_path) = cx
             .sess()
             .local_crate_source_file()
@@ -74,9 +78,6 @@ impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
             return;
         };
 
-        let Attribute::Parsed(AttributeKind::DocComment { span, .. }) = attr else {
-            return;
-        };
         let (fragments, _) = attrs_to_doc_fragments(std::iter::once((attr, None)), true);
 
         let doc = assemble_doc_fragments(fragments);

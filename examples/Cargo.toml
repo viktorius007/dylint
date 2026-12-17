@@ -1,6 +1,6 @@
 [package]
 name = "dylint_examples"
-version = "6.6.0"
+version = "6.7.0"
 description = "A dummy package for testing the example Dylint libraries"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -9,7 +9,7 @@ publish = false
 [build-dependencies]
 nested_workspace = { workspace = true }
 
-dylint_internal = { version = "=6.6.0", path = "../internal" }
+dylint_internal = { version = "=6.7.0", path = "../internal" }
 
 [dev-dependencies]
 cargo-util = { workspace = true }
@@ -20,7 +20,7 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 walkdir = { workspace = true }
 
-dylint_internal = { version = "=6.6.0", path = "../internal", features = [
+dylint_internal = { version = "=6.7.0", path = "../internal", features = [
     "clippy_utils",
     "examples",
 ] }
@@ -37,4 +37,13 @@ roots = [
     "testing/straggler",
     "experimental/derive_opportunity",
     "experimental/missing_doc_comment_llm",
+]
+# smoelius: Work around: https://github.com/briansmith/ring/issues/2454
+env.remove = [
+    "CARGO_CFG_TARGET_ARCH",
+    "CARGO_CFG_TARGET_ENDIAN",
+    "CARGO_CFG_TARGET_ENV",
+    "CARGO_CFG_TARGET_OS",
+    "CARGO_MANIFEST_DIR",
+    "CARGO_PKG_NAME",
 ]
