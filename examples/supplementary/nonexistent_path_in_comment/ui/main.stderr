@@ -39,5 +39,45 @@ LL | // See ../nonexistent:directory:with:colons/file.rs:1:1
    |
    = help: verify the path is correct or remove the reference
 
-warning: 5 warnings emitted
+warning: referenced path does not exist
+  --> $DIR/main.rs:55:8
+   |
+LL | // See sqlite/nonexistent.rs::function and sqlite/nonexistent.rs::delete_*
+   |        ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/main.rs:55:44
+   |
+LL | // See sqlite/nonexistent.rs::function and sqlite/nonexistent.rs::delete_*
+   |                                            ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/main.rs:58:8
+   |
+LL | // See ../src/nonexistent/<name>.rs and ../$DIR/<name>.rs
+   |        ^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/main.rs:60:10
+   |
+LL | /// See `sqlite/nonexistent.rs`.
+   |          ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/main.rs:75:14
+   |
+LL |     /// See `sqlite/nonexistent.rs`.
+   |              ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: 10 warnings emitted
 

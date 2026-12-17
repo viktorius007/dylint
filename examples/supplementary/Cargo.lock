@@ -780,7 +780,6 @@ dependencies = [
 name = "nonexistent_path_in_comment"
 version = "6.7.0"
 dependencies = [
- "cargo_metadata",
  "clippy_utils",
  "dylint_linting",
  "dylint_testing",
