@@ -169,9 +169,12 @@ fn build(opts: &opts::Dylint, toolchain: &str, driver_dir: &Path) -> Result<()> 
     let mut command = cargo::build(&format!("driver for toolchain `{toolchain}`"))
         .quiet(opts.quiet)
         .build();
+    // The driver hashes every library's contents in every rustc session; unoptimized, that alone
+    // costs about 160 ms per session with 45 libraries loaded.
     command
         .sanitize_environment()
         .envs([(env::RUSTFLAGS, rustflags)])
+        .arg("--release")
         .current_dir(package);
     if opts.library_selection().target_dir.is_some() {
         // Keep this temporary build out of the checked project's artifact directory.
