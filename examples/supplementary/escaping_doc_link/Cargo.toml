@@ -11,9 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cargo-util = { workspace = true }
-cargo_metadata = { workspace = true }
 clippy_utils = { workspace = true }
-once_cell = { workspace = true }
 pulldown-cmark = { workspace = true }
 
 dylint_linting = { path = "../../../utils/linting" }

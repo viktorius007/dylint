@@ -480,11 +480,9 @@ name = "escaping_doc_link"
 version = "6.7.0"
 dependencies = [
  "cargo-util",
- "cargo_metadata",
  "clippy_utils",
  "dylint_linting",
  "dylint_testing",
- "once_cell",
  "pulldown-cmark",
 ]
 

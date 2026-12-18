@@ -5,19 +5,15 @@
 
 extern crate rustc_attr_ir;
 extern crate rustc_resolve;
-extern crate rustc_span;
 
-use cargo_metadata::{Metadata, MetadataCommand};
 use clippy_utils::diagnostics::span_lint;
-use once_cell::sync::OnceCell;
 use pulldown_cmark::{Options, Parser};
 use rustc_attr_ir::{Attribute, AttributeKind};
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass};
 use rustc_resolve::rustdoc::{DocFragment, add_doc_fragment, attrs_to_doc_fragments};
-use rustc_span::RealFileName;
-use std::path::{Path, PathBuf, absolute};
+use std::path::{Path, PathBuf};
 
-dylint_linting::impl_late_lint! {
+dylint_linting::declare_late_lint! {
     /// ### What it does
     ///
     /// Checks for doc comment links that refer to files outside of their source file's package.
@@ -41,13 +37,7 @@ dylint_linting::impl_late_lint! {
     /// [docs.rs]: https://docs.rs
     pub ESCAPING_DOC_LINK,
     Warn,
-    "doc comment links that escape their packages",
-    EscapingDocLink::default()
-}
-
-#[derive(Default)]
-struct EscapingDocLink {
-    metadata: OnceCell<Metadata>,
+    "doc comment links that escape their packages"
 }
 
 impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
@@ -56,27 +46,12 @@ impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
             return;
         };
 
-        let Some(source_path) = cx
-            .sess()
-            .local_crate_source_file()
-            .as_ref()
-            .and_then(RealFileName::local_path)
-            .and_then(|path| absolute(path).ok())
-        else {
+        // Cargo sets this for each package it compiles, so no `cargo metadata` run is needed to
+        // find the package the crate belongs to.
+        let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
             return;
         };
-
-        assert!(source_path.is_absolute());
-
-        let source_dir = source_path.parent().unwrap_or_else(|| Path::new("/"));
-
-        assert!(source_dir.is_absolute());
-
-        let metadata = self.metadata(source_dir);
-
-        let Some(manifest_dir) = find_package(metadata, source_dir) else {
-            return;
-        };
+        let manifest_dir = Path::new(&manifest_dir);
 
         let (fragments, _) = attrs_to_doc_fragments(std::iter::once((attr, None)), true);
 
@@ -117,40 +92,6 @@ impl<'tcx> LateLintPass<'tcx> for EscapingDocLink {
             }
         }
     }
-}
-
-impl EscapingDocLink {
-    fn metadata(&self, source_dir: &Path) -> &Metadata {
-        self.metadata.get_or_init(|| {
-            MetadataCommand::new()
-                .current_dir(source_dir)
-                .no_deps()
-                .exec()
-                .unwrap()
-        })
-    }
-}
-
-fn find_package<'a>(metadata: &'a Metadata, source_dir: &Path) -> Option<&'a Path> {
-    metadata.packages.iter().fold(None, |closest_dir, package| {
-        if let Some(manifest_dir) = package.manifest_path.parent() {
-            if source_dir.starts_with(manifest_dir) {
-                match closest_dir {
-                    None => Some(manifest_dir.as_std_path()),
-                    Some(closest_dir)
-                        if closest_dir.components().count() < manifest_dir.components().count() =>
-                    {
-                        Some(manifest_dir.as_std_path())
-                    }
-                    _ => closest_dir,
-                }
-            } else {
-                closest_dir
-            }
-        } else {
-            closest_dir
-        }
-    })
 }
 
 // smoelius: `assemble_doc_fragments` is based on code from Clippy's `doc-markdown` lint:

@@ -49,9 +49,7 @@ exclude = [".cargo", "src"]
 
 [workspace.dependencies]
 cargo-util = "0.2"
-cargo_metadata = "0.23"
 clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "3908db84fa183f43713298ae61603ddaca755559" }
-once_cell = "1.21"
 pulldown-cmark = "0.13"
 regex = "1.13"
 serde = "1.0"
