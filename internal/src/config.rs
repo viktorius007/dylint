@@ -46,16 +46,33 @@ enum Inner {
     Other(String),
 }
 
-static CONFIG_TABLE: OnceLock<toml::Table> = OnceLock::new();
+struct Config {
+    text: String,
+    table: toml::Table,
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
 
 pub fn get() -> Option<&'static toml::Table> {
-    CONFIG_TABLE.get()
+    CONFIG.get().map(|config| &config.table)
+}
+
+/// Returns the text the configuration was initialized from.
+pub fn text() -> Option<&'static str> {
+    CONFIG.get().map(|config| config.text.as_str())
 }
 
 // rirze: Return the configuration file's path so `dylint_linting` can load it into rustc's source
 // map to track changes.
+//
+// The configuration is `DYLINT_TOML` if set, otherwise the workspace's `dylint.toml`, if any.
 pub fn try_init_with_metadata(metadata: &cargo_metadata::Metadata) -> Result<Option<PathBuf>> {
-    if CONFIG_TABLE.get().is_some() {
+    if CONFIG.get().is_some() {
+        return Ok(None);
+    }
+
+    if let Ok(value) = std::env::var(crate::env::DYLINT_TOML) {
+        init_from_string(&value)?;
         return Ok(None);
     }
 
@@ -83,7 +100,7 @@ pub fn try_init_with_metadata(metadata: &cargo_metadata::Metadata) -> Result<Opt
 }
 
 pub fn init_from_string(s: &str) -> Result<()> {
-    assert!(CONFIG_TABLE.get().is_none());
+    assert!(CONFIG.get().is_none());
 
     let toml: toml::Value = toml::from_str(s)?;
 
@@ -94,9 +111,12 @@ pub fn init_from_string(s: &str) -> Result<()> {
 
     // smoelius: Rewrite this function (`init_from_string`) and eliminate the next `expect` once
     // `get_or_try_init` stabilizes: https://github.com/rust-lang/rust/issues/109737
-    CONFIG_TABLE
-        .set(table)
-        .unwrap_or_else(|error| panic!("`CONFIG_TABLE` was determined to be unset above: {error}"));
+    CONFIG
+        .set(Config {
+            text: s.to_owned(),
+            table,
+        })
+        .unwrap_or_else(|_| panic!("`CONFIG` was determined to be unset above"));
 
     Ok(())
 }

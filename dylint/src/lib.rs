@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::{Metadata, MetadataCommand};
 use dylint_internal::{
-    CommandExt, cargo, driver as dylint_driver, env, parse_path_with_toolchain,
+    CommandExt, cargo, config, driver as dylint_driver, env, parse_path_with_toolchain,
     rustup::SanitizeEnvironment,
 };
 use std::{
@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env::{consts, current_dir},
     ffi::OsStr,
-    fs::{File, OpenOptions, read_to_string},
+    fs::{File, OpenOptions},
     hash::{DefaultHasher, Hasher},
     path::{MAIN_SEPARATOR, Path, PathBuf},
     sync::LazyLock,
@@ -602,17 +602,8 @@ fn workspace_metadata<'a>(
 /// Passed to the libraries in `DYLINT_TOML`, so that no library in any compiler session runs
 /// `cargo metadata` to find the file.
 fn dylint_toml(metadata: &Metadata) -> Result<String> {
-    if let Ok(value) = env::var(env::DYLINT_TOML) {
-        return Ok(value);
-    }
-    let path = metadata.workspace_root.join("dylint.toml");
-    let exists = path
-        .try_exists()
-        .with_context(|| format!("Could not determine whether {path:?} exists"))?;
-    if !exists {
-        return Ok(String::new());
-    }
-    read_to_string(&path).with_context(|| format!("Could not read {path:?}"))
+    config::try_init_with_metadata(metadata)?;
+    Ok(config::text().unwrap_or_default().to_owned())
 }
 
 /// Returns a value that changes when the configuration changes.
