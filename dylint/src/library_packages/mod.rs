@@ -10,6 +10,7 @@ use dylint_internal::{
 use glob::glob;
 use serde::{Deserialize, de::IntoDeserializer};
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     fs,
     path::{Path, PathBuf, absolute},
 };
@@ -19,17 +20,21 @@ use std::{
 mod impl_;
 
 use impl_::{
-    GlobalContext, PackageId, SourceId, dependency_source_id_and_root, pkg_dir, short_hash,
+    GlobalContext, PackageId, SourceId, dependency_source_id_and_root, short_hash, workspace_dir,
 };
 
 type Object = serde_json::Map<String, serde_json::Value>;
 
 #[derive(Clone, Debug)]
 pub struct Package {
-    /// Directory where the package's libraries are built
+    /// Directory where the package's workspace is built for the package's toolchain
     target_directory: PathBuf,
     /// Path to the package's directory
     pub root: PathBuf,
+    /// Path to the directory of the package's workspace
+    workspace_root: PathBuf,
+    /// The workspace's configured Cargo build directory, if it is not its target directory
+    build_directory: Option<PathBuf>,
     /// The package's [`PackageId`], which includes the package's name, version, and source id
     pub id: PackageId,
     /// Name of the `cdylib` the package builds
@@ -235,35 +240,82 @@ fn library_packages_from_dylint_toml(
     Ok(libraries.into_iter().flatten().collect())
 }
 
+/// The fields of a library entry that select its source.
+type SourceKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 fn library_packages(
+    opts: &opts::Dylint,
+    metadata: &Metadata,
+    libraries: &[Library],
+) -> Result<Vec<Package>> {
+    library_packages_inner(opts, metadata, libraries)
+        .with_context(|| "Could not build metadata entries")
+}
+
+fn library_packages_inner(
     opts: &opts::Dylint,
     metadata: &Metadata,
     libraries: &[Library],
 ) -> Result<Vec<Package>> {
     let gctx = GlobalContext::default()?;
 
-    let packages = libraries
-        .iter()
-        .map(|library| library_package(opts, metadata, &gctx, library))
-        .collect::<Result<Vec<_>>>()
-        .with_context(|| "Could not build metadata entries")?;
+    // Entries that name the same source share its root, so each Git source is fetched once. The
+    // package directories are grouped by source, since no two sources share a workspace.
+    let mut roots = BTreeMap::<SourceKey, (SourceId, PathBuf)>::new();
+    let mut sources = BTreeMap::<SourceId, (Option<String>, Vec<PathBuf>)>::new();
+    for library in libraries {
+        let details = toml_detailed_dependency(library)?;
+        let key = (
+            details.git.clone(),
+            details.branch.clone(),
+            details.tag.clone(),
+            details.rev.clone(),
+            details.path.clone(),
+        );
+        let (source_id, dependency_root) = match roots.entry(key) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => entry
+                .insert(dependency_source_id_and_root(
+                    opts, metadata, &gctx, details,
+                )?)
+                .clone(),
+        };
+        let paths = library_paths(library, &dependency_root)?;
+        sources
+            .entry(source_id)
+            .or_insert_with(|| (details.git.clone(), Vec::new()))
+            .1
+            .extend(paths);
+    }
 
-    Ok(packages.into_iter().flatten().collect())
+    let rustup_overrides = rustup_overrides()?;
+    let sources = sources.into_iter().collect::<Vec<_>>();
+    let packages = crate::parallel::map(&sources, |(source_id, (git, paths))| {
+        source_packages(
+            opts,
+            metadata,
+            source_id,
+            git.as_deref(),
+            paths,
+            &rustup_overrides,
+        )
+    });
+
+    let mut library_packages = Vec::new();
+    for packages in packages {
+        library_packages.extend(packages?);
+    }
+    Ok(library_packages)
 }
 
-fn library_package(
-    opts: &opts::Dylint,
-    metadata: &Metadata,
-    gctx: &GlobalContext,
-    library: &Library,
-) -> Result<Vec<Package>> {
-    let details = toml_detailed_dependency(library)?;
-
-    // smoelius: The dependency root cannot be canonicalized here. It could contain a `glob` pattern
-    // (e.g., `*`), because Dylint allows `path` entries to contain `glob` patterns.
-    let (source_id, dependency_root) =
-        dependency_source_id_and_root(opts, metadata, gctx, details)?;
-
+/// Returns the directories a library entry's patterns match in its source.
+fn library_paths(library: &Library, dependency_root: &Path) -> Result<Vec<PathBuf>> {
     let patterns = if let Some(StringOrVec(patterns)) = &library.pattern {
         patterns.clone()
     } else {
@@ -294,7 +346,7 @@ fn library_package(
                 //
                 // This problem keeps coming up. For example, it recently came up in:
                 // https://github.com/trailofbits/dylint/pull/944
-                let dependency_root = cargo_util::paths::normalize_path(&dependency_root);
+                let dependency_root = cargo_util::paths::normalize_path(dependency_root);
                 ensure!(
                     path_buf.starts_with(&dependency_root),
                     "Pattern `{pattern}` could refer to `{}`, which is outside of `{}`",
@@ -318,61 +370,147 @@ fn library_package(
         }
     }
 
-    // smoelius: Collecting the package ids before building reveals missing/unparsable `Cargo.toml`
-    // files sooner.
+    Ok(paths.into_iter().filter(|path| path.is_dir()).collect())
+}
 
-    // smoelius: Why are we doing this complicated dance at all? Because we want to leverage Cargo's
-    // download cache. But we also want to support git repositories with libraries that use
-    // different compiler versions. And we have to work around the fact that "all projects within a
-    // workspace are intended to be built with the same version of the compiler"
-    // (https://github.com/rust-lang/rustup/issues/1399#issuecomment-383376082).
-
-    // smoelius: Experiments suggest that a considerable amount of Dylint's start up time is spent
-    // in the following loop, and a considerable (though not necessarily dominant) fraction of that
-    // is spent in `active_toolchain`.
-    //
-    // Each path runs `cargo metadata` and `rustup`, so the paths are visited in parallel.
-    let paths = paths
-        .into_iter()
-        .filter(|path| path.is_dir())
-        .collect::<Vec<_>>();
-    let packages = crate::parallel::map(&paths, |path| -> Result<Option<Package>> {
-        // smoelius: Canonicalize `path` before calling `package_with_root`, which will compare
-        // `path` to package paths in Cargo metadata. Cargo may resolve symlinks (e.g., `/var` to
+/// Returns the packages in one source's directories.
+///
+/// The metadata of each workspace is fetched once and serves all of the workspace's members, and
+/// each toolchain is looked up once per directory that selects it (`toolchain_scope`).
+fn source_packages(
+    opts: &opts::Dylint,
+    metadata: &Metadata,
+    source_id: &SourceId,
+    git: Option<&str>,
+    paths: &[PathBuf],
+    rustup_overrides: &[PathBuf],
+) -> Result<Vec<Package>> {
+    let mut workspaces = Vec::new();
+    let mut toolchains = BTreeMap::<Option<PathBuf>, String>::new();
+    let mut packages = Vec::new();
+    for path in paths {
+        // smoelius: Canonicalize `path` before looking up its package, which compares `path` to
+        // package paths in Cargo metadata. Cargo may resolve symlinks (e.g., `/var` to
         // `/private/var` on macOS), so an uncanonicalized path could cause its package to be
         // skipped.
         let path = dunce::canonicalize(path)
             .with_context(|| format!("Could not canonicalize `{}`", path.display()))?;
         // smoelius: Ignore subdirectories that do not contain packages.
-        let package = match package_with_root(&path) {
-            Ok(package) => package,
+        let (workspace, package) = match workspace_package(&mut workspaces, &path) {
+            Ok((index, package)) => (&workspaces[index], package),
             Err(error) => {
                 warn(opts, &error.to_string());
-                return Ok(None);
+                continue;
             }
         };
         // smoelius: When `__cargo_cli` is enabled, `source_id`'s type is `String`.
         #[allow(clippy::clone_on_copy)]
         let package_id = package_id(&package, source_id.clone());
         let lib_name = package_library_name(&package)?;
-        let toolchain = active_toolchain(&path)?;
-        let target_directory = library_package_target_directory(
-            metadata,
-            &package,
-            &toolchain,
-            &path,
-            details.git.as_deref(),
-        )?;
-        Ok(Some(Package {
+        let toolchain = match toolchains.entry(toolchain_scope(&path, rustup_overrides)) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let toolchain = active_toolchain(entry.key().as_deref().unwrap_or(&path))?;
+                entry.insert(toolchain).clone()
+            }
+        };
+        let workspace_root = workspace.workspace_root.clone().into_std_path_buf();
+        let target_directory =
+            library_package_target_directory(metadata, &workspace_root, &toolchain, git)?;
+        let build_directory = workspace
+            .build_directory
+            .as_ref()
+            .filter(|directory| **directory != workspace.target_directory)
+            .map(|directory| directory.clone().into_std_path_buf());
+        packages.push(Package {
             target_directory,
             root: path,
+            workspace_root,
+            build_directory,
             id: package_id,
             lib_name,
             toolchain,
-        }))
-    });
+        });
+    }
+    Ok(packages)
+}
 
-    packages.into_iter().filter_map(Result::transpose).collect()
+/// Returns the index in `workspaces` of the workspace whose member is at `package_root`, and the
+/// member. A workspace not yet in `workspaces` is fetched and added.
+fn workspace_package(
+    workspaces: &mut Vec<Metadata>,
+    package_root: &Path,
+) -> Result<(usize, MetadataPackage)> {
+    ensure!(
+        package_root.join("Cargo.toml").is_file(),
+        "Found no packages in `{}`",
+        package_root.to_string_lossy()
+    );
+    if let Some(found) = workspaces
+        .iter()
+        .enumerate()
+        .find_map(|(index, workspace)| {
+            cargo::package_with_root(workspace, package_root)
+                .ok()
+                .map(|package| (index, package))
+        })
+    {
+        return Ok(found);
+    }
+    // smoelius: Both `cargo_path` and `sanitize_environment` must be called. Without the call to
+    // `cargo_path`, `cargo_metadata` will use `$CARGO`. Without the call to `sanitize_environment`,
+    // `CARGO`, etc. will be set and the `rustup` proxy will invoke the wrong `cargo`.
+    let workspace = MetadataCommand::new()
+        .cargo_path("cargo")
+        .sanitize_environment()
+        .current_dir(package_root)
+        .no_deps()
+        .exec()?;
+    let package = cargo::package_with_root(&workspace, package_root)?;
+    workspaces.push(workspace);
+    Ok((workspaces.len() - 1, package))
+}
+
+/// Returns the directory whose rustup override or toolchain file selects the toolchain for `path`,
+/// or `None` if rustup's default toolchain applies. Walking up from `path`, rustup checks each
+/// directory for an override first and a toolchain file second.
+fn toolchain_scope(path: &Path, rustup_overrides: &[PathBuf]) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|directory| {
+            rustup_overrides.iter().any(|path| path == directory)
+                || ["rust-toolchain", "rust-toolchain.toml"]
+                    .iter()
+                    .any(|name| directory.join(name).is_file())
+        })
+        .map(Path::to_path_buf)
+}
+
+/// Returns the directories that have a rustup directory override (`rustup override set`).
+fn rustup_overrides() -> Result<Vec<PathBuf>> {
+    let rustup_home = if let Some(path) = std::env::var_os(env::RUSTUP_HOME) {
+        PathBuf::from(path)
+    } else {
+        std::env::home_dir()
+            .context("Could not find HOME directory")?
+            .join(".rustup")
+    };
+    let settings = rustup_home.join("settings.toml");
+    let contents = match fs::read_to_string(&settings) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not read `{}`", settings.display()));
+        }
+    };
+    let table = contents
+        .parse::<toml::Table>()
+        .with_context(|| format!("Could not parse `{}`", settings.display()))?;
+    Ok(table
+        .get("overrides")
+        .and_then(toml::Value::as_table)
+        .map_or_else(Vec::new, |overrides| {
+            overrides.keys().map(PathBuf::from).collect()
+        }))
 }
 
 fn toml_detailed_dependency(library: &Library) -> Result<&TomlDetailedDependency> {
@@ -396,22 +534,6 @@ fn toml_detailed_dependency(library: &Library) -> Result<&TomlDetailedDependency
     }
 
     Ok(&library.details)
-}
-
-fn package_with_root(package_root: &Path) -> Result<MetadataPackage> {
-    // smoelius: For the long term, we should investigate having a "cache" that maps paths to
-    // `cargo_metadata::Metadata`.
-    // smoelius: Both `cargo_path` and `sanitize_environment` must be called. Without the call to
-    // `cargo_path`, `cargo_metadata` will use `$CARGO`. Without the call to `sanitize_environment`,
-    // `CARGO`, etc. will be set and the `rustup` proxy will invoke the wrong `cargo`.
-    let metadata = MetadataCommand::new()
-        .cargo_path("cargo")
-        .sanitize_environment()
-        .current_dir(package_root)
-        .no_deps()
-        .exec()?;
-
-    cargo::package_with_root(&metadata, package_root)
 }
 
 fn package_id(package: &MetadataPackage, source_id: SourceId) -> PackageId {
@@ -442,12 +564,12 @@ pub fn package_library_name(package: &MetadataPackage) -> Result<String> {
         })
 }
 
-/// Returns the Cargo target directory for a library package in the workspace being linted.
+/// Returns the Cargo target directory for a library workspace and toolchain, in the workspace being
+/// linted.
 pub fn library_package_target_directory(
     metadata: &Metadata,
-    package: &MetadataPackage,
+    workspace_root: &Path,
     toolchain: &str,
-    package_root: &Path,
     git: Option<&str>,
 ) -> Result<PathBuf> {
     let dylint_libraries_dir = if let Some(path) = std::env::var_os(env::DYLINT_LIBRARIES_DIR) {
@@ -464,118 +586,190 @@ pub fn library_package_target_directory(
             .join("dylint/libraries")
             .into_std_path_buf()
     };
-    library_package_target_directory_inner(
-        &dylint_libraries_dir,
-        package,
-        toolchain,
-        package_root,
-        git,
-    )
+    library_package_target_directory_inner(&dylint_libraries_dir, workspace_root, toolchain, git)
 }
 
 pub fn library_package_target_directory_inner(
     libraries_dir: impl AsRef<Path>,
-    package: &MetadataPackage,
+    workspace_root: impl AsRef<Path>,
     toolchain: &str,
-    package_root: impl AsRef<Path>,
     git: Option<&str>,
 ) -> Result<PathBuf> {
-    let pkg_dir = pkg_dir(
-        package.name.as_str(),
-        &package.version,
-        toolchain,
-        package_root,
-        git,
-    )?;
-    Ok(libraries_dir.as_ref().join(pkg_dir))
+    let workspace_dir = workspace_dir(toolchain, workspace_root, git)?;
+    Ok(libraries_dir.as_ref().join(workspace_dir))
 }
 
-pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> {
-    let path = package.library_path_with_toolchain();
+/// Builds the packages' libraries and returns their paths, in the packages' order.
+///
+/// Each library workspace is built once per toolchain, for all of its selected members together, so
+/// that their dependencies are compiled once. The builds run concurrently and draw from one
+/// jobserver.
+pub fn build_libraries(opts: &opts::Dylint, packages: &[&Package]) -> Result<Vec<PathBuf>> {
+    // Only nightly Cargo resolves features per member (`build_workspace`). Elsewhere each member is
+    // built alone, still in the shared target directory.
+    let mut builds = BTreeMap::<(&Path, Option<usize>), Vec<usize>>::new();
+    for (index, package) in packages.iter().enumerate() {
+        let alone = (!is_nightly(&package.toolchain)).then_some(index);
+        builds
+            .entry((&package.target_directory, alone))
+            .or_default()
+            .push(index);
+    }
+    let builds = builds
+        .into_values()
+        .map(|indices| {
+            indices
+                .into_iter()
+                .map(|index| (index, packages[index]))
+                .collect()
+        })
+        .collect::<Vec<Vec<_>>>();
+    let built = crate::parallel::map(&builds, |members| {
+        build_workspace(
+            opts,
+            &members
+                .iter()
+                .map(|&(_, package)| package)
+                .collect::<Vec<_>>(),
+        )
+    });
+    let mut paths = vec![PathBuf::new(); packages.len()];
+    for (members, built) in builds.iter().zip(built) {
+        for (&(index, _), path) in members.iter().zip(built?) {
+            paths[index] = path;
+        }
+    }
+    Ok(paths)
+}
+
+/// Builds the libraries of `members`, which share a workspace, toolchain, and target directory.
+fn build_workspace(opts: &opts::Dylint, members: &[&Package]) -> Result<Vec<PathBuf>> {
+    let [first, ..] = members else {
+        return Ok(Vec::new());
+    };
 
     if !opts.library_selection().no_build {
         // smoelius: Clear `RUSTFLAGS` so that changes to it do not cause workspace metadata entries
         // to be rebuilt.
-        let mut command =
-            cargo::build(&format!("workspace metadata entry `{}`", package.id.name()))
-                .quiet(opts.quiet)
-                .build();
+        let mut command = cargo::build(&format!(
+            "workspace metadata entries {}",
+            entry_names(members)
+        ))
+        .quiet(opts.quiet)
+        .build();
+        // Cargo's configuration and toolchain discovery start in a member's directory, as when the
+        // member is built alone; the members share a toolchain.
         command
             .sanitize_environment()
             .env_remove(env::RUSTFLAGS)
-            .current_dir(&package.root)
+            .current_dir(&first.root)
             .args(["--release", "--target-dir"])
-            .arg(&package.target_directory);
+            .arg(&first.target_directory);
+        // Features are resolved per member, as if each were built alone. Otherwise a member that
+        // enables a feature of a shared dependency enables it for all: `dylint_linting`'s
+        // `constituent` feature, enabled by a member that bundles others, removes every other
+        // member's `dylint_version`.
+        if members.len() > 1 {
+            command.args([
+                "-Zfeature-unification",
+                "--config",
+                "resolver.feature-unification=\"package\"",
+            ]);
+        }
+        for member in members {
+            command
+                .arg("--package")
+                .arg(format!("{}@{}", member.id.name(), member.id.version()));
+        }
         jobserver()?.configure(&mut command);
         let cargo_home = home::cargo_home().and_then(|home| dunce::canonicalize(home).ok());
         let cache_root = cargo_home
             .as_deref()
-            .and_then(|home| cached_package_root(home, &package.root));
-        let manifest = if let (Some(home), Some(cache_root)) = (&cargo_home, cache_root) {
+            .and_then(|home| cached_package_root(home, &first.workspace_root));
+        let manifests = if let (Some(home), Some(cache_root)) = (&cargo_home, cache_root) {
             // Keep Cargo's configuration and toolchain discovery in the original working
             // directory, even though its manifest and default lockfile live under the target.
             command.env(env::CARGO_HOME, home);
-            let metadata = MetadataCommand::new()
-                .cargo_path("cargo")
-                .sanitize_environment()
-                .current_dir(&package.root)
-                .env(env::CARGO_HOME, home)
-                .env(env::CARGO_TARGET_DIR, &package.target_directory)
-                .no_deps()
-                .exec()?;
-            if let Some(directory) = metadata
-                .build_directory
-                .filter(|directory| *directory != metadata.target_directory)
-            {
-                let package_dir = package
+            if let Some(directory) = &first.build_directory {
+                let package_dir = first
                     .target_directory
                     .file_name()
                     .context("Library target directory has no name")?;
-                let directory = directory.into_std_path_buf();
                 let normalized =
-                    dunce::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
+                    dunce::canonicalize(directory).unwrap_or_else(|_| directory.clone());
                 let build_directory = if cached_package_root(home, &normalized).is_some() {
-                    package.target_directory.clone()
+                    first.target_directory.clone()
                 } else {
                     directory.join(package_dir)
                 };
                 command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
             }
-            let root = library_build_source(&cache_root, &package.target_directory)?;
-            let workspace = metadata.workspace_root.as_std_path();
-            seed_library_lockfile(workspace, &root.join(workspace.strip_prefix(&cache_root)?))?;
-            let manifest = root
-                .join(package.root.strip_prefix(cache_root)?)
-                .join("Cargo.toml");
-            command.arg("--manifest-path").arg(&manifest);
-            manifest
+            let root = library_build_source(&cache_root, &first.target_directory)?;
+            let workspace = root.join(first.workspace_root.strip_prefix(&cache_root)?);
+            seed_library_lockfile(&first.workspace_root, &workspace)?;
+            command
+                .arg("--manifest-path")
+                .arg(workspace.join("Cargo.toml"));
+            members
+                .iter()
+                .map(|member| {
+                    Ok(root
+                        .join(member.root.strip_prefix(&cache_root)?)
+                        .join("Cargo.toml"))
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
             ensure!(
-                !package.id.is_git(),
+                !first.id.is_git(),
                 "Could not find the Cargo checkout containing `{}`",
-                package.root.display()
+                first.root.display()
             );
-            package.root.join("Cargo.toml")
+            members
+                .iter()
+                .map(|member| member.root.join("Cargo.toml"))
+                .collect()
         };
-        let filename = library_plain_filename(&package.lib_name);
-        let host = parse_toolchain(&package.toolchain).map(|(_, target)| target);
-        let plain_path = cargo::artifact_path(
-            cargo::build_artifacts(&mut command, opts.quiet)?
-                .into_iter()
-                .filter(|artifact| {
-                    artifact.manifest_path == manifest && artifact.target.name == package.lib_name
-                })
-                .flat_map(|artifact| artifact.filenames)
-                .filter(|filename_path| filename_path.file_name() == Some(&filename))
-                .map(PathBuf::from),
-            host.as_deref(),
-            &package.lib_name,
-        )?;
-        copy_library_if_changed(&plain_path, &path)?;
+        let artifacts = cargo::build_artifacts(&mut command, opts.quiet)?;
+        for (member, manifest) in members.iter().zip(&manifests) {
+            let filename = library_plain_filename(&member.lib_name);
+            let host = parse_toolchain(&member.toolchain).map(|(_, target)| target);
+            let plain_path = cargo::artifact_path(
+                artifacts
+                    .iter()
+                    .filter(|artifact| {
+                        artifact.manifest_path == *manifest
+                            && artifact.target.name == member.lib_name
+                    })
+                    .flat_map(|artifact| artifact.filenames.iter())
+                    .filter(|filename_path| filename_path.file_name() == Some(&filename))
+                    .map(PathBuf::from),
+                host.as_deref(),
+                &member.lib_name,
+            )?;
+            copy_library_if_changed(&plain_path, &member.library_path_with_toolchain())?;
+        }
     }
 
-    dunce::canonicalize(&path)
-        .with_context(|| format!("Could not canonicalize `{}`", path.display()))
+    members
+        .iter()
+        .map(|member| {
+            let path = member.library_path_with_toolchain();
+            dunce::canonicalize(&path)
+                .with_context(|| format!("Could not canonicalize `{}`", path.display()))
+        })
+        .collect()
+}
+
+fn is_nightly(toolchain: &str) -> bool {
+    toolchain == "nightly" || toolchain.starts_with("nightly-")
+}
+
+fn entry_names(members: &[&Package]) -> String {
+    members
+        .iter()
+        .map(|member| format!("`{}`", member.id.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The job tokens every library build draws from. Builds run together (`resolve`), and without a

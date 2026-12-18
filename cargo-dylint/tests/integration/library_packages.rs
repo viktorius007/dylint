@@ -1025,9 +1025,8 @@ fn library_path(
     let toolchain = active_toolchain(&package_root).unwrap();
     let target_directory = dylint::__library_package_target_directory_inner(
         libraries_dir,
-        &package,
+        &metadata.workspace_root,
         &toolchain,
-        package_root,
         git,
     )
     .unwrap();

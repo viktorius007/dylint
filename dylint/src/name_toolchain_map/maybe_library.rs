@@ -11,8 +11,35 @@ impl MaybeLibrary {
         self.inner.path()
     }
 
-    pub fn build(&self, opts: &crate::opts::Dylint) -> Result<PathBuf> {
-        self.inner.build(opts)
+    /// Builds the libraries that are packages and returns every library's path, in the order
+    /// given.
+    #[cfg_attr(not(__library_packages), allow(clippy::unnecessary_wraps))]
+    pub fn build_all(opts: &crate::opts::Dylint, libraries: &[&Self]) -> Result<Vec<PathBuf>> {
+        #[cfg(__library_packages)]
+        {
+            let packages = libraries
+                .iter()
+                .filter_map(|library| match &library.inner {
+                    Inner::Package(package) => Some(&**package),
+                    Inner::Path(_) => None,
+                })
+                .collect::<Vec<_>>();
+            let mut built = crate::library_packages::build_libraries(opts, &packages)?.into_iter();
+            libraries
+                .iter()
+                .map(|library| match &library.inner {
+                    Inner::Path(path) => Ok(path.clone()),
+                    Inner::Package(_) => built
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("A library package was not built")),
+                })
+                .collect()
+        }
+        #[cfg(not(__library_packages))]
+        {
+            let _ = opts;
+            Ok(libraries.iter().map(|library| library.path()).collect())
+        }
     }
 }
 
@@ -28,7 +55,7 @@ impl From<PathBuf> for MaybeLibrary {
 impl From<crate::library_packages::Package> for MaybeLibrary {
     fn from(package: crate::library_packages::Package) -> Self {
         Self {
-            inner: Inner::Package(package),
+            inner: Inner::Package(Box::new(package)),
         }
     }
 }
@@ -38,7 +65,7 @@ pub enum Inner {
     Path(PathBuf),
 
     #[cfg(__library_packages)]
-    Package(crate::library_packages::Package),
+    Package(Box<crate::library_packages::Package>),
 }
 
 impl Inner {
@@ -48,19 +75,6 @@ impl Inner {
 
             #[cfg(__library_packages)]
             Self::Package(package) => package.library_path_with_toolchain(),
-        }
-    }
-
-    #[cfg_attr(
-        not(__library_packages),
-        allow(unused_variables, clippy::unnecessary_wraps)
-    )]
-    fn build(&self, opts: &crate::opts::Dylint) -> Result<PathBuf> {
-        match self {
-            Self::Path(path) => Ok(path.clone()),
-
-            #[cfg(__library_packages)]
-            Self::Package(package) => crate::library_packages::build_library(opts, package),
         }
     }
 }

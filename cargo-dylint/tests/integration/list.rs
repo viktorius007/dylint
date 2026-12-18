@@ -60,12 +60,10 @@ fn metadata_and_lib_path_are_deduplicated() {
         .success();
 
     let library_metadata = cargo::metadata(&library_dir_path).unwrap();
-    let package = library_metadata.root_package().unwrap();
     let target_directory = dylint::__library_package_target_directory(
         &cargo::metadata(manifest_dir.path()).unwrap(),
-        package,
+        library_metadata.workspace_root.as_std_path(),
         &toolchain,
-        &library_dir_path,
         None,
     )
     .unwrap();

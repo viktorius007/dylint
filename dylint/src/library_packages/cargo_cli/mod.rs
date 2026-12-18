@@ -19,7 +19,7 @@ mod util;
 use util::CanonicalUrl;
 pub(super) use util::short_hash;
 
-const PKG_DIR_SCHEMA_VERSION: u8 = 0;
+const WORKSPACE_DIR_SCHEMA_VERSION: u8 = 1;
 
 pub struct GlobalContext;
 
@@ -53,18 +53,19 @@ impl PackageId {
         &self.name
     }
 
+    pub const fn version(&self) -> &Version {
+        &self.version
+    }
+
     pub(super) const fn is_git(&self) -> bool {
         !self.source_id.is_empty()
     }
 }
 
-pub fn pkg_dir(
-    name: &str,
-    version: &Version,
-    toolchain: &str,
-    root: impl AsRef<Path>,
-    git: Option<&str>,
-) -> Result<String> {
+/// Names the directory a library workspace is built in. It depends on the workspace's location
+/// (for a Git checkout, the repository's URL, the checked-out revision, and the path within it) and
+/// on the toolchain, but not on the workspace's contents, which Cargo tracks itself.
+pub fn workspace_dir(toolchain: &str, root: impl AsRef<Path>, git: Option<&str>) -> Result<String> {
     let root = root.as_ref();
     let root = dunce::canonicalize(root)
         .with_context(|| format!("Could not canonicalize `{}`", root.display()))?;
@@ -86,15 +87,21 @@ pub fn pkg_dir(
     } else {
         (None, None, root)
     };
-    let hash = short_hash(&(
-        PKG_DIR_SCHEMA_VERSION,
-        name,
-        version,
-        toolchain,
-        url,
-        revision,
-        path,
-    ));
+    // The name is for people; the hash keeps directories apart. A checkout's directory is named
+    // after its revision, so a Git workspace at the repository's root is named after the URL.
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .or_else(|| {
+            url.as_ref()?
+                .raw_canonicalized_url()
+                .path_segments()?
+                .next_back()
+                .filter(|segment| !segment.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "workspace".to_owned());
+    let hash = short_hash(&(WORKSPACE_DIR_SCHEMA_VERSION, toolchain, url, revision, path));
     Ok(format!("{name}-{hash}"))
 }
 
@@ -257,40 +264,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_pkg_dir_depends_version_toolchain_and_path_but_not_contents() {
+    fn local_workspace_dir_depends_on_toolchain_and_path_but_not_contents() {
         let first = tempdir().unwrap();
         let second = tempdir().unwrap();
-        let version_010 = Version::new(0, 1, 0);
-        let version_020 = Version::new(0, 2, 0);
-        let dir = pkg_dir("library", &version_010, "toolchain-a", &first, None).unwrap();
-        assert!(dir.starts_with("library-"));
-        assert_ne!(
-            dir,
-            pkg_dir("library", &version_020, "toolchain-a", &first, None).unwrap()
-        );
-        assert_ne!(
-            dir,
-            pkg_dir("library", &version_010, "toolchain-b", &first, None).unwrap()
-        );
-        assert_ne!(
-            dir,
-            pkg_dir("library", &version_010, "toolchain-a", &second, None).unwrap()
-        );
+        let dir = workspace_dir("toolchain-a", &first, None).unwrap();
+        let name = first.path().file_name().unwrap().to_string_lossy();
+        assert!(dir.starts_with(&format!("{name}-")));
+        assert_ne!(dir, workspace_dir("toolchain-b", &first, None).unwrap());
+        assert_ne!(dir, workspace_dir("toolchain-a", &second, None).unwrap());
 
         write(first.path().join("source"), "changed source").unwrap();
-        assert_eq!(
-            dir,
-            pkg_dir("library", &version_010, "toolchain-a", &first, None).unwrap()
-        );
+        assert_eq!(dir, workspace_dir("toolchain-a", &first, None).unwrap());
 
         #[cfg(unix)]
         {
             let alias = second.path().join("alias");
             std::os::unix::fs::symlink(&first, &alias).unwrap();
-            assert_eq!(
-                dir,
-                pkg_dir("library", &version_010, "toolchain-a", &alias, None).unwrap()
-            );
+            assert_eq!(dir, workspace_dir("toolchain-a", &alias, None).unwrap());
         }
     }
 }

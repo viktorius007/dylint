@@ -11,7 +11,11 @@ pub fn map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> 
             .collect::<Vec<_>>();
         handles
             .into_iter()
-            .map(|handle| handle.join().unwrap_or_else(|payload| panic::resume_unwind(payload)))
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
+            })
             .collect()
     })
 }
