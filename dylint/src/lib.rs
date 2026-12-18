@@ -11,10 +11,11 @@ use dylint_internal::{
     rustup::SanitizeEnvironment,
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     env::{consts, current_dir},
     ffi::OsStr,
-    fs::{OpenOptions, read},
+    fs::{File, OpenOptions, read_to_string},
     hash::{DefaultHasher, Hasher},
     path::{MAIN_SEPARATOR, Path, PathBuf},
     sync::LazyLock,
@@ -396,7 +397,13 @@ fn check_or_fix(
     #[cfg(__library_packages)] name_toolchain_map: &NameToolchainMap,
 ) -> Result<()> {
     let clippy_disable_docs_links = clippy_disable_docs_links()?;
-    let dylint_toml_digest = dylint_toml_digest(opts)?;
+    let metadata = workspace_metadata(
+        opts,
+        #[cfg(__library_packages)]
+        name_toolchain_map,
+    )?;
+    let dylint_toml = dylint_toml(&metadata)?;
+    let dylint_toml_digest = dylint_toml_digest(&dylint_toml);
 
     let mut failures = Vec::new();
 
@@ -431,7 +438,7 @@ fn check_or_fix(
         {
             command
                 .arg("--target-dir")
-                .arg(target_dir(opts, toolchain)?);
+                .arg(target_dir(&metadata, toolchain));
         }
         let mut args = Vec::new();
         if let Some(path) = &check_opts.lib_sel.manifest_path {
@@ -462,6 +469,7 @@ fn check_or_fix(
                 ),
                 (env::DYLINT_LIBS, &dylint_libs),
                 (env::DYLINT_METADATA, &dylint_metadata_str),
+                (env::DYLINT_TOML, &dylint_toml),
                 (env::DYLINT_TOML_DIGEST, &dylint_toml_digest),
                 (
                     env::DYLINT_NO_DEPS,
@@ -481,21 +489,11 @@ fn check_or_fix(
         }
 
         if let Some(stderr_path) = &opts.pipe_stderr {
-            let file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(stderr_path)
-                .with_context(|| format!("Failed to open `{stderr_path}` for stderr usage"))?;
-            command.stderr(file);
+            command.stderr(open_for_append(stderr_path, "stderr")?);
         }
 
         if let Some(stdout_path) = &opts.pipe_stdout {
-            let file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(stdout_path)
-                .with_context(|| format!("Failed to open `{stdout_path}` for stdout usage"))?;
-            command.stdout(file);
+            command.stdout(open_for_append(stdout_path, "stdout")?);
         }
 
         let result = command.success();
@@ -515,6 +513,14 @@ fn check_or_fix(
             "Compilation failed with the following toolchains: {failures:?}"
         ))
     }
+}
+
+fn open_for_append(path: &str, usage: &str) -> Result<File> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .with_context(|| format!("Failed to open `{path}` for {usage} usage"))
 }
 
 fn list_lints(opts: &opts::Dylint, resolved: &ToolchainMap) -> Result<()> {
@@ -575,35 +581,52 @@ fn clippy_disable_docs_links() -> Result<String> {
     serde_json::to_string(&val).map_err(Into::into)
 }
 
-/// Returns a value that changes when the workspace's `dylint.toml` changes or is created.
-fn dylint_toml_digest(opts: &opts::Dylint) -> Result<String> {
-    let metadata = metadata_from_library_selection(opts)?;
-    let dylint_toml = metadata.workspace_root.join("dylint.toml");
-
-    let mut hasher = DefaultHasher::new();
-    hasher.write(b"dylint-toml-digest-v1");
-    let exists = dylint_toml
-        .try_exists()
-        .with_context(|| format!("Could not determine whether {dylint_toml:?} exists"))?;
-    if exists {
-        hasher.write(b"\x07present");
-        let contents =
-            read(&dylint_toml).with_context(|| format!("Could not read {dylint_toml:?}"))?;
-        hasher.write(&contents);
-    } else {
-        hasher.write(b"\x06absent");
+/// Returns the target workspace's metadata: the copy fetched to resolve the libraries, if any.
+#[cfg_attr(not(__library_packages), allow(clippy::elidable_lifetime_names))]
+fn workspace_metadata<'a>(
+    opts: &'a opts::Dylint,
+    #[cfg(__library_packages)] name_toolchain_map: &'a NameToolchainMap,
+) -> Result<Cow<'a, Metadata>> {
+    #[cfg(__library_packages)]
+    if let Some(metadata) = name_toolchain_map.cargo_metadata()? {
+        return Ok(Cow::Borrowed(metadata));
     }
-
-    Ok(format!("{:016x}", hasher.finish()))
+    metadata_from_library_selection(opts).map(Cow::Owned)
 }
 
-fn target_dir(opts: &opts::Dylint, toolchain: &str) -> Result<PathBuf> {
-    let metadata = metadata_from_library_selection(opts)?;
-    Ok(metadata
+/// Returns the configuration every library reads: `DYLINT_TOML` if set, else the workspace's
+/// `dylint.toml`. A missing file is the empty configuration, as in `dylint_linting`.
+///
+/// Passed to the libraries in `DYLINT_TOML`, so that no library in any compiler session runs
+/// `cargo metadata` to find the file.
+fn dylint_toml(metadata: &Metadata) -> Result<String> {
+    if let Ok(value) = env::var(env::DYLINT_TOML) {
+        return Ok(value);
+    }
+    let path = metadata.workspace_root.join("dylint.toml");
+    let exists = path
+        .try_exists()
+        .with_context(|| format!("Could not determine whether {path:?} exists"))?;
+    if !exists {
+        return Ok(String::new());
+    }
+    read_to_string(&path).with_context(|| format!("Could not read {path:?}"))
+}
+
+/// Returns a value that changes when the configuration changes.
+fn dylint_toml_digest(dylint_toml: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(b"dylint-toml-digest-v2");
+    hasher.write(dylint_toml.as_bytes());
+    format!("{:016x}", hasher.finish())
+}
+
+fn target_dir(metadata: &Metadata, toolchain: &str) -> PathBuf {
+    metadata
         .target_directory
         .join("dylint/target")
         .join(toolchain)
-        .into())
+        .into()
 }
 
 fn metadata_from_library_selection(opts: &opts::Dylint) -> Result<Metadata> {
