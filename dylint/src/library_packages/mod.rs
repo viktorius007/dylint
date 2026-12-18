@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs,
     path::{Path, PathBuf, absolute},
+    process::Command,
 };
 
 #[cfg(feature = "__cargo_cli")]
@@ -682,53 +683,7 @@ fn build_workspace(opts: &opts::Dylint, members: &[&Package]) -> Result<Vec<Path
                 .arg(format!("{}@{}", member.id.name(), member.id.version()));
         }
         jobserver()?.configure(&mut command);
-        let cargo_home = home::cargo_home().and_then(|home| dunce::canonicalize(home).ok());
-        let cache_root = cargo_home
-            .as_deref()
-            .and_then(|home| cached_package_root(home, &first.workspace_root));
-        let manifests = if let (Some(home), Some(cache_root)) = (&cargo_home, cache_root) {
-            // Keep Cargo's configuration and toolchain discovery in the original working
-            // directory, even though its manifest and default lockfile live under the target.
-            command.env(env::CARGO_HOME, home);
-            if let Some(directory) = &first.build_directory {
-                let package_dir = first
-                    .target_directory
-                    .file_name()
-                    .context("Library target directory has no name")?;
-                let normalized =
-                    dunce::canonicalize(directory).unwrap_or_else(|_| directory.clone());
-                let build_directory = if cached_package_root(home, &normalized).is_some() {
-                    first.target_directory.clone()
-                } else {
-                    directory.join(package_dir)
-                };
-                command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
-            }
-            let root = library_build_source(&cache_root, &first.target_directory)?;
-            let workspace = root.join(first.workspace_root.strip_prefix(&cache_root)?);
-            seed_library_lockfile(&first.workspace_root, &workspace)?;
-            command
-                .arg("--manifest-path")
-                .arg(workspace.join("Cargo.toml"));
-            members
-                .iter()
-                .map(|member| {
-                    Ok(root
-                        .join(member.root.strip_prefix(&cache_root)?)
-                        .join("Cargo.toml"))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            ensure!(
-                !first.id.is_git(),
-                "Could not find the Cargo checkout containing `{}`",
-                first.root.display()
-            );
-            members
-                .iter()
-                .map(|member| member.root.join("Cargo.toml"))
-                .collect()
-        };
+        let manifests = member_manifests(&mut command, members)?;
         let artifacts = cargo::build_artifacts(&mut command, opts.quiet)?;
         for (member, manifest) in members.iter().zip(&manifests) {
             let filename = library_plain_filename(&member.lib_name);
@@ -758,6 +713,61 @@ fn build_workspace(opts: &opts::Dylint, members: &[&Package]) -> Result<Vec<Path
                 .with_context(|| format!("Could not canonicalize `{}`", path.display()))
         })
         .collect()
+}
+
+/// Points `command` at the members' workspace and returns each member's manifest path as Cargo
+/// will report it. A workspace in Cargo's git cache is built from a linked copy under the target
+/// directory, so that its lockfile and build output stay out of the cache.
+fn member_manifests(command: &mut Command, members: &[&Package]) -> Result<Vec<PathBuf>> {
+    let [first, ..] = members else {
+        return Ok(Vec::new());
+    };
+    let cargo_home = home::cargo_home().and_then(|home| dunce::canonicalize(home).ok());
+    let cache_root = cargo_home
+        .as_deref()
+        .and_then(|home| cached_package_root(home, &first.workspace_root));
+    if let (Some(home), Some(cache_root)) = (&cargo_home, cache_root) {
+        // Keep Cargo's configuration and toolchain discovery in the original working
+        // directory, even though its manifest and default lockfile live under the target.
+        command.env(env::CARGO_HOME, home);
+        if let Some(directory) = &first.build_directory {
+            let package_dir = first
+                .target_directory
+                .file_name()
+                .context("Library target directory has no name")?;
+            let normalized = dunce::canonicalize(directory).unwrap_or_else(|_| directory.clone());
+            let build_directory = if cached_package_root(home, &normalized).is_some() {
+                first.target_directory.clone()
+            } else {
+                directory.join(package_dir)
+            };
+            command.env(env::CARGO_BUILD_BUILD_DIR, build_directory);
+        }
+        let root = library_build_source(&cache_root, &first.target_directory)?;
+        let workspace = root.join(first.workspace_root.strip_prefix(&cache_root)?);
+        seed_library_lockfile(&first.workspace_root, &workspace)?;
+        command
+            .arg("--manifest-path")
+            .arg(workspace.join("Cargo.toml"));
+        members
+            .iter()
+            .map(|member| {
+                Ok(root
+                    .join(member.root.strip_prefix(&cache_root)?)
+                    .join("Cargo.toml"))
+            })
+            .collect()
+    } else {
+        ensure!(
+            !first.id.is_git(),
+            "Could not find the Cargo checkout containing `{}`",
+            first.root.display()
+        );
+        Ok(members
+            .iter()
+            .map(|member| member.root.join("Cargo.toml"))
+            .collect())
+    }
 }
 
 fn is_nightly(toolchain: &str) -> bool {
