@@ -23,11 +23,10 @@ use rustc_ast::{
 use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_errors::Applicability;
 use rustc_hir::{
-    Block, ExprKind, HirId, Item, ItemKind, Node, OwnerNode, Pat, PatKind, Path, PathSegment,
-    StmtKind, UseKind, UsePath, UseTree,
+    Block, ExprKind, HirId, Item, ItemId, ItemKind, Node, OwnerNode, Pat, PatKind, Path,
+    PathSegment, StmtKind, UseKind, UsePath, UseTree,
     def::{DefKind, Namespace, Res},
     def_id::{CRATE_DEF_ID, DefId, LocalDefId, LocalModId},
-    intravisit::{Visitor, walk_item},
 };
 use rustc_lint::{
     EarlyContext, EarlyLintPass, LateContext, LateLintPass, LintContext, LintStore,
@@ -43,6 +42,7 @@ use rustc_span::{
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
+    iter::successors,
     sync::{Arc, Mutex},
 };
 
@@ -249,9 +249,14 @@ struct InconsistentQualification {
     qualified_functions: HashSet<(DefId, Symbol, DefId)>,
     bare_functions: HashMap<(LocalModId, DefId), Vec<(HirId, Ident, Applicability)>>,
     mixed_modules: HashMap<(LocalModId, DefId), (Span, Vec<(HirId, Span, Ident, Applicability)>)>,
+    uses: ScopedUses,
 }
 
 impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
+    fn check_crate(&mut self, cx: &LateContext<'tcx>) {
+        self.uses = ScopedUses::collect(cx.tcx);
+    }
+
     fn check_path(&mut self, cx: &LateContext<'tcx>, path: &Path<'tcx>, hir_id: HirId) {
         if let Some(first) = path.segments.first() {
             let module = cx.tcx.parent_module(hir_id);
@@ -321,7 +326,7 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
         }
         if is_source
             && let Some((span, note_span, note, source_module, import_span)) =
-                find_qualification(cx, path, hir_id)
+                find_qualification(cx, &self.uses, path, hir_id)
         {
             let applicability = applicability();
             let (_, qualified_functions) = self
@@ -343,9 +348,17 @@ impl<'tcx> LateLintPass<'tcx> for InconsistentQualification {
                 }
                 return;
             }
-            let shortening = shorten_path(cx, path, hir_id, span);
+            let shortening = shorten_path(cx, &self.uses, path, hir_id, span);
             let import = if shortening.is_none() {
-                additional_import(cx, path, hir_id, span, source_module, import_span)
+                additional_import(
+                    cx,
+                    &self.uses,
+                    path,
+                    hir_id,
+                    span,
+                    source_module,
+                    import_span,
+                )
             } else {
                 None
             };
@@ -892,54 +905,82 @@ fn collect_use_names(
     }
 }
 
+/// The crate's source `use` items, grouped by enclosing scope (`None` for the crate root), each
+/// group in source order. Built once per crate, so a path checks only the imports of its own
+/// scopes instead of walking each scope's subtree.
+#[derive(Default)]
+struct ScopedUses(HashMap<Option<HirId>, Vec<ItemId>>);
+
+impl ScopedUses {
+    fn collect(tcx: TyCtxt<'_>) -> Self {
+        let mut uses: HashMap<_, Vec<_>> = HashMap::new();
+        for item_id in tcx.hir_free_items() {
+            let item = tcx.hir_item(item_id);
+            if matches!(item.kind, ItemKind::Use(..)) && !item.span.from_expansion() {
+                uses.entry(tcx.hir_get_enclosing_scope(item.hir_id()))
+                    .or_default()
+                    .push(item_id);
+            }
+        }
+        for group in uses.values_mut() {
+            group.sort_by_key(|&item_id| tcx.hir_item(item_id).span.lo());
+        }
+        Self(uses)
+    }
+
+    fn in_scope<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        scope: Option<HirId>,
+    ) -> impl Iterator<Item = &'tcx Item<'tcx>> {
+        self.0
+            .get(&scope)
+            .into_iter()
+            .flatten()
+            .map(move |&item_id| tcx.hir_item(item_id))
+    }
+}
+
 fn find_qualification(
     cx: &LateContext<'_>,
+    uses: &ScopedUses,
     path: &Path<'_>,
     hir_id: HirId,
 ) -> Option<(Span, Span, String, DefId, Option<Span>)> {
+    let tcx = cx.tcx;
+    let in_crate_root = tcx.parent_module(hir_id).is_top_level_module();
+    // Enclosing scopes from innermost outward. Crate-root imports (scope `None`) are in scope
+    // only for paths in the crate-root module.
+    let scopes: Vec<_> = successors(Some(tcx.hir_get_enclosing_scope(hir_id)), |scope| {
+        scope.map(|scope| tcx.hir_get_enclosing_scope(scope))
+    })
+    .filter(|scope| scope.is_some() || in_crate_root)
+    .collect();
     // Check only modules present in the path, not all ancestors of the resolved item.
-    for mod_def_id in path
-        .segments
+    path.segments
         .iter()
         .rev()
         .filter_map(|segment| segment.res.mod_def_id())
-    {
-        let syms_mod = cx.get_def_path(mod_def_id);
-        // smoelius: Iterate over all enclosing scopes.
-        let mut current_hir_id = hir_id;
-        loop {
-            let enclosing_scope_hir_id = cx.tcx.hir_get_enclosing_scope(current_hir_id);
-            let mut visitor = UseVisitor {
-                cx,
-                enclosing_scope_hir_id,
-                path,
-                syms_mod: &syms_mod,
-                source_module: mod_def_id,
-                path_hir_id: hir_id,
-                diagnostic: None,
-            };
-            if let Some(enclosing_scope_hir_id) = enclosing_scope_hir_id {
-                let node = cx.tcx.hir_node(enclosing_scope_hir_id);
-                visitor.visit_scope(node);
-                current_hir_id = enclosing_scope_hir_id;
-            } else {
-                let parent_module_local_def_id = cx.tcx.parent_module(hir_id);
-                let parent_module = cx.tcx.hir_get_module(parent_module_local_def_id);
-                visitor.visit_mod(parent_module.0, parent_module.1, parent_module_local_def_id);
-            }
-            if visitor.diagnostic.is_some() {
-                return visitor.diagnostic;
-            }
-            if enclosing_scope_hir_id.is_none() {
-                break;
-            }
-        }
-    }
-    None
+        .find_map(|source_module| {
+            let syms_mod = cx.get_def_path(source_module);
+            scopes.iter().find_map(|&enclosing_scope_hir_id| {
+                let matcher = UseMatcher {
+                    cx,
+                    enclosing_scope_hir_id,
+                    path,
+                    syms_mod: &syms_mod,
+                    source_module,
+                    path_hir_id: hir_id,
+                };
+                uses.in_scope(tcx, enclosing_scope_hir_id)
+                    .find_map(|item| matcher.match_item(item))
+            })
+        })
 }
 
 fn shorten_path(
     cx: &LateContext<'_>,
+    uses: &ScopedUses,
     path: &Path<'_>,
     hir_id: HirId,
     report_span: Span,
@@ -989,7 +1030,7 @@ fn shorten_path(
                 segments: &segments,
                 ..*path
             };
-            if find_qualification(cx, &shortened, hir_id).is_some() {
+            if find_qualification(cx, uses, &shortened, hir_id).is_some() {
                 continue;
             }
             if !imported_qualifier {
@@ -1055,6 +1096,7 @@ fn qualifier_is_imported(
 
 fn additional_import(
     cx: &LateContext<'_>,
+    uses: &ScopedUses,
     path: &Path<'_>,
     hir_id: HirId,
     report_span: Span,
@@ -1089,7 +1131,7 @@ fn additional_import(
         segments: &path.segments[index..],
         ..*path
     };
-    if find_qualification(cx, &shortened, hir_id).is_some() {
+    if find_qualification(cx, uses, &shortened, hir_id).is_some() {
         return None;
     }
 
@@ -1675,14 +1717,13 @@ fn scope_has_local(tcx: TyCtxt<'_>, node: Node<'_>, ident: Ident) -> bool {
     }
 }
 
-struct UseVisitor<'cx, 'tcx, 'syms> {
+struct UseMatcher<'cx, 'tcx, 'syms> {
     cx: &'cx LateContext<'tcx>,
     enclosing_scope_hir_id: Option<HirId>,
     path: &'cx Path<'cx>,
     syms_mod: &'syms [Symbol],
     source_module: DefId,
     path_hir_id: HirId,
-    diagnostic: Option<(Span, Span, String, DefId, Option<Span>)>,
 }
 
 enum PathMatch<'hir> {
@@ -1690,87 +1731,58 @@ enum PathMatch<'hir> {
     Mod,
 }
 
-impl<'tcx> Visitor<'tcx> for UseVisitor<'_, 'tcx, '_> {
-    type NestedFilter = rustc_middle::hir::nested_filter::All;
-
-    fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
-        self.cx.tcx
-    }
-
-    fn visit_item(&mut self, item: &'tcx Item) {
-        if self.diagnostic.is_some() {
-            return;
+impl<'tcx> UseMatcher<'_, 'tcx, '_> {
+    /// Returns the diagnostic for `item` when it is a `use` that imports the path's
+    /// `source_module` or a prefix of the path, and is not conditionally compiled away from it.
+    fn match_item(
+        &self,
+        item: &'tcx Item<'tcx>,
+    ) -> Option<(Span, Span, String, DefId, Option<Span>)> {
+        if conditionally_imported(self.cx.tcx, item.hir_id(), self.path_hir_id) {
+            return None;
         }
-
-        if !item.span.from_expansion()
-            && self.cx.tcx.hir_get_enclosing_scope(item.hir_id()) == self.enclosing_scope_hir_id
-            && !conditionally_imported(self.cx.tcx, item.hir_id(), self.path_hir_id)
-            && let ItemKind::Use(use_tree) = &item.kind
-            && let Some((path_match, leaf_span, group_span)) = self.match_use_tree(&[], use_tree)
-        {
-            let (span, msg) = match path_match {
-                PathMatch::Prefix(matched_prefix) => {
-                    let span = matched_prefix
-                        .first()
-                        .unwrap()
-                        .ident
-                        .span
-                        .with_hi(matched_prefix.last().unwrap().ident.span.hi());
-                    let path =
-                        path_to_string(matched_prefix.iter().map(|segment| &segment.ident.name));
-                    (span, format!("`{path}` was imported here"))
-                }
-                PathMatch::Mod => {
-                    let path = path_to_string(self.syms_mod);
-                    (
-                        self.path.span,
-                        format!("items from `{path}` were imported here"),
-                    )
-                }
-            };
-            let note_span = if matches!(use_tree.kind, UseKind::Nested { .. }) {
-                leaf_span
-            } else {
-                item.span
-            };
-            let import = if item.vis_span.is_empty()
-                && self.cx.tcx.hir_attrs(item.hir_id()).is_empty()
-                && use_tree.prefix.segments.first().is_some_and(|first| {
-                    matches!(first.ident.name, kw::Crate | kw::PathRoot)
-                        || first
-                            .res
-                            .mod_def_id()
-                            .is_some_and(|id| !id.is_local() && id.is_crate_root())
-                }) {
-                group_span.or_else(|| {
-                    matches!(path_match, PathMatch::Mod)
-                        .then(|| single_import_span(use_tree, self.source_module))
-                        .flatten()
-                })
-            } else {
-                None
-            };
-            self.diagnostic = Some((span, note_span, msg, self.source_module, import));
-        }
-        walk_item(self, item);
-    }
-}
-
-// smoelius: `visit_scope` is based on the source of:
-// https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/hir/map/struct.Map.html#method.get_enclosing_scope
-// Does something similar already exist and I am just not seeing it?
-impl<'tcx> UseVisitor<'_, 'tcx, '_> {
-    fn visit_scope(&mut self, node: Node<'tcx>) {
-        match node {
-            Node::Item(item) => self.visit_item(item),
-            Node::ForeignItem(foreign_item) => self.visit_foreign_item(foreign_item),
-            Node::TraitItem(trait_item) => self.visit_trait_item(trait_item),
-            Node::ImplItem(impl_item) => self.visit_impl_item(impl_item),
-            Node::Block(block) => self.visit_block(block),
-            _ => {
-                panic!("Unexpected node: {node:?}")
+        let ItemKind::Use(use_tree) = &item.kind else {
+            return None;
+        };
+        let (path_match, leaf_span, group_span) = self.match_use_tree(&[], use_tree)?;
+        let (span, msg) = match path_match {
+            PathMatch::Prefix(matched_prefix) => {
+                let (first, last) = (matched_prefix.first()?, matched_prefix.last()?);
+                let span = first.ident.span.with_hi(last.ident.span.hi());
+                let path = path_to_string(matched_prefix.iter().map(|segment| &segment.ident.name));
+                (span, format!("`{path}` was imported here"))
             }
-        }
+            PathMatch::Mod => {
+                let path = path_to_string(self.syms_mod);
+                (
+                    self.path.span,
+                    format!("items from `{path}` were imported here"),
+                )
+            }
+        };
+        let note_span = if matches!(use_tree.kind, UseKind::Nested { .. }) {
+            leaf_span
+        } else {
+            item.span
+        };
+        let import = if item.vis_span.is_empty()
+            && self.cx.tcx.hir_attrs(item.hir_id()).is_empty()
+            && use_tree.prefix.segments.first().is_some_and(|first| {
+                matches!(first.ident.name, kw::Crate | kw::PathRoot)
+                    || first
+                        .res
+                        .mod_def_id()
+                        .is_some_and(|id| !id.is_local() && id.is_crate_root())
+            }) {
+            group_span.or_else(|| {
+                matches!(path_match, PathMatch::Mod)
+                    .then(|| single_import_span(use_tree, self.source_module))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        Some((span, note_span, msg, self.source_module, import))
     }
 
     fn match_use_tree<'a>(
