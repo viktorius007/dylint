@@ -330,23 +330,25 @@ fn library_package(
     // smoelius: Experiments suggest that a considerable amount of Dylint's start up time is spent
     // in the following loop, and a considerable (though not necessarily dominant) fraction of that
     // is spent in `active_toolchain`.
-    let mut packages = Vec::new();
-    for path in paths {
-        if !path.is_dir() {
-            continue;
-        }
+    //
+    // Each path runs `cargo metadata` and `rustup`, so the paths are visited in parallel.
+    let paths = paths
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    let packages = crate::parallel::map(&paths, |path| -> Result<Option<Package>> {
         // smoelius: Canonicalize `path` before calling `package_with_root`, which will compare
         // `path` to package paths in Cargo metadata. Cargo may resolve symlinks (e.g., `/var` to
         // `/private/var` on macOS), so an uncanonicalized path could cause its package to be
         // skipped.
-        let path = dunce::canonicalize(&path)
+        let path = dunce::canonicalize(path)
             .with_context(|| format!("Could not canonicalize `{}`", path.display()))?;
         // smoelius: Ignore subdirectories that do not contain packages.
         let package = match package_with_root(&path) {
             Ok(package) => package,
             Err(error) => {
                 warn(opts, &error.to_string());
-                continue;
+                return Ok(None);
             }
         };
         // smoelius: When `__cargo_cli` is enabled, `source_id`'s type is `String`.
@@ -361,16 +363,16 @@ fn library_package(
             &path,
             details.git.as_deref(),
         )?;
-        packages.push(Package {
+        Ok(Some(Package {
             target_directory,
             root: path,
             id: package_id,
             lib_name,
             toolchain,
-        });
-    }
+        }))
+    });
 
-    Ok(packages)
+    packages.into_iter().filter_map(Result::transpose).collect()
 }
 
 fn toml_detailed_dependency(library: &Library) -> Result<&TomlDetailedDependency> {
@@ -504,6 +506,7 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
             .current_dir(&package.root)
             .args(["--release", "--target-dir"])
             .arg(&package.target_directory);
+        jobserver()?.configure(&mut command);
         let cargo_home = home::cargo_home().and_then(|home| dunce::canonicalize(home).ok());
         let cache_root = cargo_home
             .as_deref()
@@ -573,6 +576,17 @@ pub fn build_library(opts: &opts::Dylint, package: &Package) -> Result<PathBuf> 
 
     dunce::canonicalize(&path)
         .with_context(|| format!("Could not canonicalize `{}`", path.display()))
+}
+
+/// The job tokens every library build draws from. Builds run together (`resolve`), and without a
+/// shared pool each Cargo would start one compiler per core.
+fn jobserver() -> Result<&'static jobserver::Client> {
+    static JOBSERVER: once_cell::sync::OnceCell<jobserver::Client> =
+        once_cell::sync::OnceCell::new();
+    JOBSERVER.get_or_try_init(|| {
+        let limit = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        jobserver::Client::new(limit).context("Could not create a jobserver")
+    })
 }
 
 fn cached_package_root(cargo_home: &Path, path: &Path) -> Option<PathBuf> {

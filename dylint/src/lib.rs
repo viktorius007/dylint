@@ -47,6 +47,8 @@ pub use library_packages::{
 
 pub mod opts;
 
+mod parallel;
+
 #[cfg(feature = "package_options")]
 mod package_options;
 
@@ -251,19 +253,26 @@ fn resolve(opts: &opts::Dylint, name_toolchain_map: &NameToolchainMap) -> Result
     if lib_sel.all {
         let name_toolchain_map = name_toolchain_map.get_or_try_init()?;
 
+        let mut libraries = Vec::new();
         for other in name_toolchain_map.values() {
             for (toolchain, maybe_libraries) in other {
                 detect_collisions(maybe_libraries)?;
-
-                let paths = maybe_libraries
-                    .iter()
-                    .map(|maybe_library| maybe_library.build(opts))
-                    .collect::<Result<Vec<_>>>()?;
-                toolchain_map
-                    .entry(toolchain.clone())
-                    .or_default()
-                    .extend(paths);
+                libraries.extend(
+                    maybe_libraries
+                        .iter()
+                        .map(|maybe_library| (toolchain, maybe_library)),
+                );
             }
+        }
+
+        // Each library is its own Cargo build: a warm run's no-op checks overlap, and a cold run's
+        // builds share one jobserver (`library_packages::build_library`).
+        let paths = parallel::map(&libraries, |(_, maybe_library)| maybe_library.build(opts));
+        for ((toolchain, _), path) in libraries.iter().zip(paths) {
+            toolchain_map
+                .entry((*toolchain).clone())
+                .or_default()
+                .insert(path?);
         }
     }
 

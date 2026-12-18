@@ -528,6 +528,7 @@ dependencies = [
  "glob",
  "heck",
  "hex",
+ "jobserver",
  "libc",
  "log",
  "once_cell",
